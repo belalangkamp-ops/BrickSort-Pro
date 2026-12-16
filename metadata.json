@@ -1,0 +1,6 @@
+{
+  "name": "BrickSort Pro",
+  "description": "LEGO Set-Sortier- & KI-Kamera-Erkennungs-Cockpit mit Rebrickable-Teilelisten, Brickognize-Scanner, Prioritäts-Haufen und lokaler Offline-Speicherung.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

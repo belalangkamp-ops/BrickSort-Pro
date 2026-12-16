@@ -44,16 +44,18 @@ interface ScannerViewProps {
   onOpenSetDetail: (setId: string) => void;
 }
 
+const BASE_PREFIX = (import.meta.env.BASE_URL || './').replace(/\/?$/, '/');
+
 const SAMPLE_TEST_BRICKS = [
   {
     id: 'red-2x4',
     label: 'Beispiel: 2x4 Stein Rot',
-    src: '/src/assets/images/test_brick_red_2x4_1797426519240.jpg',
+    src: `${BASE_PREFIX}src/assets/images/test_brick_red_2x4_1797426519240.jpg`,
   },
   {
     id: 'blue-1x2',
     label: 'Beispiel: 1x2 Platte Blau',
-    src: '/src/assets/images/test_plate_blue_1x2_1797426520947.jpg',
+    src: `${BASE_PREFIX}src/assets/images/test_plate_blue_1x2_1797426520947.jpg`,
   },
 ];
 

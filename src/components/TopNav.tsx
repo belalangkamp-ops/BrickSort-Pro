@@ -1,5 +1,17 @@
 import React from 'react';
-import { Camera, Layers, Moon, Settings, Sun, Users } from 'lucide-react';
+import {
+  Camera,
+  CloudCheck,
+  Layers,
+  Loader2,
+  LogIn,
+  Moon,
+  Settings,
+  Sun,
+  UserPlus,
+  Users,
+} from 'lucide-react';
+import type { AccountState, AuthModalTab } from '../types/account';
 import type { AppTab, Profile } from '../types/bricks';
 
 interface TopNavProps {
@@ -10,6 +22,8 @@ interface TopNavProps {
   onSwitchProfile: (profileId: string) => void;
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
+  account: AccountState;
+  onOpenAuthModal: (tab: AuthModalTab) => void;
 }
 
 const NAV_ITEMS: Array<{ id: AppTab; label: string; icon: React.FC<{ className?: string }> }> = [
@@ -27,16 +41,20 @@ export const TopNav: React.FC<TopNavProps> = ({
   onSwitchProfile,
   theme,
   onToggleTheme,
+  account,
+  onOpenAuthModal,
 }) => {
+  const isLoggedIn = Boolean(account.userId);
+
   return (
     <>
       <header className="sticky top-0 z-40 border-b border-slate-200/90 dark:border-slate-800/90 bg-white/90 dark:bg-[#0B0E15]/90 backdrop-blur-md">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4 sm:gap-8">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-2 sm:gap-4">
           {/* Zone 1: Brand Wordmark */}
           <button
             type="button"
             onClick={() => onSelectTab('scanner')}
-            className="flex items-center gap-2.5 text-left whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-cyan-500 rounded-lg"
+            className="flex items-center gap-2 text-left whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-cyan-500 rounded-lg"
           >
             <span className="w-8 h-8 rounded-lg rgb-border-shell flex items-center justify-center shrink-0">
               <span className="w-full h-full rounded-[6.5px] bg-white dark:bg-[#0D111A] flex items-center justify-center">
@@ -47,7 +65,7 @@ export const TopNav: React.FC<TopNavProps> = ({
                 </svg>
               </span>
             </span>
-            <span className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-white">
+            <span className="font-display text-base sm:text-lg font-bold tracking-tight text-slate-900 dark:text-white">
               BrickSort Pro
             </span>
           </button>
@@ -55,7 +73,7 @@ export const TopNav: React.FC<TopNavProps> = ({
           {/* Zone 2: Desktop Navigation Links */}
           <nav
             aria-label="Hauptnavigation"
-            className="hidden md:flex items-center gap-2"
+            className="hidden lg:flex items-center gap-1.5"
           >
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
@@ -65,7 +83,7 @@ export const TopNav: React.FC<TopNavProps> = ({
                   key={item.id}
                   type="button"
                   onClick={() => onSelectTab(item.id)}
-                  className={`px-3.5 py-2 rounded-lg text-sm font-medium inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 min-h-[40px] ${
+                  className={`px-3 py-2 rounded-lg text-sm font-medium inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 min-h-[40px] ${
                     isActive
                       ? 'bg-slate-900 text-white dark:bg-white/10 dark:text-white shadow-sm'
                       : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100 dark:text-slate-400 dark:hover:text-white dark:hover:bg-white/5'
@@ -78,8 +96,8 @@ export const TopNav: React.FC<TopNavProps> = ({
             })}
           </nav>
 
-          {/* Zone 3: Profile Switcher + Light/Dark Mode Toggle */}
-          <div className="flex items-center gap-2.5 shrink-0">
+          {/* Zone 3: Account Controls + Profile Switcher + Light/Dark Mode Toggle */}
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <label htmlFor="header-profile-select" className="sr-only">
               Aktives Profil wählen
             </label>
@@ -87,7 +105,7 @@ export const TopNav: React.FC<TopNavProps> = ({
               id="header-profile-select"
               value={activeProfileId}
               onChange={(e) => onSwitchProfile(e.target.value)}
-              className="h-10 max-w-[140px] sm:max-w-[180px] truncate rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 text-sm font-medium text-slate-800 dark:text-slate-100 focus-visible:outline-2 focus-visible:outline-cyan-500"
+              className="hidden sm:block h-10 max-w-[130px] md:max-w-[155px] truncate rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-2.5 text-xs sm:text-sm font-medium text-slate-800 dark:text-slate-100 focus-visible:outline-2 focus-visible:outline-cyan-500"
             >
               {profiles.map((p) => (
                 <option key={p.id} value={p.id}>
@@ -95,6 +113,49 @@ export const TopNav: React.FC<TopNavProps> = ({
                 </option>
               ))}
             </select>
+
+            {isLoggedIn ? (
+              <button
+                type="button"
+                data-testid="header-account-button"
+                onClick={() => onSelectTab('profiles')}
+                className="min-h-[40px] px-2.5 sm:px-3 rounded-lg border border-emerald-300/70 dark:border-emerald-700/70 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 hover:opacity-90 inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0"
+              >
+                {account.syncStatus === 'syncing' || account.syncStatus === 'loading' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                ) : (
+                  <CloudCheck className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span className="max-w-[90px] sm:max-w-[130px] truncate">
+                  {account.profile?.username || account.email?.split('@')[0] || 'Konto'}
+                </span>
+              </button>
+            ) : (
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  data-testid="header-login-button"
+                  aria-label="Anmelden"
+                  title="Anmelden"
+                  onClick={() => onOpenAuthModal('login')}
+                  className="min-h-[40px] px-2.5 sm:px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <LogIn className="w-3.5 h-3.5 text-cyan-500 shrink-0" />
+                  <span className="hidden sm:inline">Anmelden</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="header-register-button"
+                  aria-label="Registrieren"
+                  title="Registrieren"
+                  onClick={() => onOpenAuthModal('register')}
+                  className="min-h-[40px] px-2.5 sm:px-3 rounded-lg bg-slate-900 text-white dark:bg-cyan-500 dark:text-slate-950 hover:opacity-90 text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <UserPlus className="w-3.5 h-3.5 shrink-0" />
+                  <span className="hidden sm:inline">Registrieren</span>
+                </button>
+              </div>
+            )}
 
             <button
               type="button"
@@ -109,22 +170,12 @@ export const TopNav: React.FC<TopNavProps> = ({
                   ? 'Heller Tageslicht-Modus'
                   : 'Dunkles RGB-Cockpit'
               }
-              className="min-h-[40px] min-w-[40px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-amber-300 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-cyan-500"
+              className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-amber-300 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-cyan-500"
             >
               {theme === 'dark' ? (
-                <>
-                  <Sun className="w-4 h-4 shrink-0" />
-                  <span className="hidden lg:inline text-xs font-medium text-slate-200">
-                    Hell
-                  </span>
-                </>
+                <Sun className="w-4 h-4 shrink-0" />
               ) : (
-                <>
-                  <Moon className="w-4 h-4 shrink-0 text-indigo-600" />
-                  <span className="hidden lg:inline text-xs font-medium text-slate-700">
-                    RGB Dark
-                  </span>
-                </>
+                <Moon className="w-4 h-4 shrink-0 text-indigo-600" />
               )}
             </button>
           </div>

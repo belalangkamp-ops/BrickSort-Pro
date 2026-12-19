@@ -1,5 +1,20 @@
 import React, { useState } from 'react';
-import { Check, KeyRound, Lock, RotateCcw, Trash2, Volume2 } from 'lucide-react';
+import {
+  Check,
+  Database,
+  KeyRound,
+  Loader2,
+  Lock,
+  RotateCcw,
+  Trash2,
+  Volume2,
+} from 'lucide-react';
+import {
+  clearSupabaseRuntimeConfig,
+  getSupabaseRuntimeConfig,
+  saveSupabaseRuntimeConfig,
+} from '../services/supabaseClient';
+import { testSupabaseConnection } from '../services/accountService';
 import type { AppSettings } from '../types/bricks';
 import { playAcceptChime, speakText } from '../utils/audioSpeech';
 
@@ -10,6 +25,7 @@ interface SettingsViewProps {
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
   onLockAccess: () => void;
   onClearTemplateCache: () => Promise<void>;
+  onSupabaseConfigChanged: () => void;
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
@@ -19,10 +35,64 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onUpdateSettings,
   onLockAccess,
   onClearTemplateCache,
+  onSupabaseConfigChanged,
 }) => {
   const [keyInput, setKeyInput] = useState(settings.customRebrickableKey);
   const [savedNotice, setSavedNotice] = useState(false);
   const [cacheNotice, setCacheNotice] = useState<string | null>(null);
+
+  const initialSupabase = getSupabaseRuntimeConfig();
+  const [supabaseUrl, setSupabaseUrl] = useState(initialSupabase.url);
+  const [supabaseAnonKey, setSupabaseAnonKey] = useState(initialSupabase.anonKey);
+  const [supabaseStatus, setSupabaseStatus] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [isTestingSupabase, setIsTestingSupabase] = useState(false);
+
+  const handleSaveSupabase = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSupabaseStatus(null);
+    try {
+      saveSupabaseRuntimeConfig(supabaseUrl, supabaseAnonKey);
+      onSupabaseConfigChanged();
+      if (supabaseUrl.trim() && supabaseAnonKey.trim()) {
+        setIsTestingSupabase(true);
+        const testRes = await testSupabaseConnection();
+        setSupabaseStatus({
+          type: testRes.ok ? 'success' : 'error',
+          text: testRes.message,
+        });
+      } else {
+        setSupabaseStatus({
+          type: 'success',
+          text: 'Supabase-Konfiguration entfernt.',
+        });
+      }
+    } catch (err) {
+      setSupabaseStatus({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Supabase-Einstellungen ungültig.',
+      });
+    } finally {
+      setIsTestingSupabase(false);
+    }
+  };
+
+  const handleResetSupabase = () => {
+    clearSupabaseRuntimeConfig();
+    const after = getSupabaseRuntimeConfig();
+    setSupabaseUrl(after.url);
+    setSupabaseAnonKey(after.anonKey);
+    onSupabaseConfigChanged();
+    setSupabaseStatus({
+      type: 'success',
+      text: 'Lokale Supabase-Verbindung zurückgesetzt.',
+    });
+  };
 
   const handleSaveKey = (e: React.FormEvent) => {
     e.preventDefault();
@@ -48,6 +118,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     ? `••••••${unlockedApiKey.slice(-4)}`
     : 'Nicht freigeschaltet';
 
+  const supabaseSourceLabel =
+    initialSupabase.source === 'env'
+      ? 'Über Umgebungsvariablen (.env) verbunden'
+      : initialSupabase.source === 'storage'
+        ? 'Lokal im Browser gespeichert'
+        : 'Noch nicht verbunden';
+
   return (
     <div className="max-w-4xl mx-auto space-y-6">
       <div>
@@ -55,8 +132,98 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           Einstellungen
         </h1>
         <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
-          API-Konfiguration, Audio-Feedback, Ersatzteile und lokaler Offline-Cache.
+          Zentrales Konto, API-Konfiguration, Audio-Feedback, Ersatzteile und lokaler Offline-Cache.
         </p>
+      </div>
+
+      {/* Supabase Account Connection */}
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111622] p-5 sm:p-6 space-y-4">
+        <div className="flex items-start gap-3">
+          <Database className="w-5 h-5 text-emerald-500 mt-0.5 shrink-0" />
+          <div>
+            <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+              Zentrales Konto (Supabase Auth &amp; Postgres)
+            </h2>
+            <p className="text-sm text-slate-600 dark:text-slate-400 mt-0.5">
+              Status: <span className="font-medium text-slate-800 dark:text-slate-200">{supabaseSourceLabel}</span> · Verwende hier nur deinen öffentlichen Anon/Publishable Key (niemals den service_role Key).
+            </p>
+          </div>
+        </div>
+
+        <form onSubmit={(e) => void handleSaveSupabase(e)} className="space-y-3">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="space-y-1">
+              <label
+                htmlFor="supabase-url-input"
+                className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+              >
+                Supabase Projekt-URL
+              </label>
+              <input
+                id="supabase-url-input"
+                type="url"
+                value={supabaseUrl}
+                onChange={(e) => setSupabaseUrl(e.target.value)}
+                placeholder="https://dein-projekt.supabase.co"
+                className="w-full h-11 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3.5 text-sm font-mono text-slate-900 dark:text-slate-100 focus-visible:outline-2 focus-visible:outline-cyan-500"
+              />
+            </div>
+            <div className="space-y-1">
+              <label
+                htmlFor="supabase-anon-key-input"
+                className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+              >
+                Öffentlicher Anon / Publishable Key
+              </label>
+              <input
+                id="supabase-anon-key-input"
+                type="password"
+                value={supabaseAnonKey}
+                onChange={(e) => setSupabaseAnonKey(e.target.value)}
+                placeholder="eyJhbGciOi..."
+                className="w-full h-11 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3.5 text-sm font-mono text-slate-900 dark:text-slate-100 focus-visible:outline-2 focus-visible:outline-cyan-500"
+              />
+            </div>
+          </div>
+
+          {supabaseStatus ? (
+            <p
+              role="status"
+              className={`text-xs font-medium ${
+                supabaseStatus.type === 'success'
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-rose-600 dark:text-rose-400'
+              }`}
+            >
+              {supabaseStatus.text}
+            </p>
+          ) : null}
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="submit"
+              disabled={isTestingSupabase}
+              className="min-h-[42px] px-4 rounded-lg bg-slate-900 text-white dark:bg-emerald-500 dark:text-slate-950 font-medium text-sm hover:opacity-90 disabled:opacity-50 inline-flex items-center gap-2 whitespace-nowrap"
+            >
+              {isTestingSupabase ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Check className="w-4 h-4" />
+              )}
+              <span>Speichern &amp; testen</span>
+            </button>
+            {initialSupabase.source === 'storage' ? (
+              <button
+                type="button"
+                onClick={handleResetSupabase}
+                className="min-h-[42px] px-4 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 text-sm font-medium inline-flex items-center gap-2 whitespace-nowrap"
+              >
+                <RotateCcw className="w-4 h-4" />
+                <span>Verbindung trennen</span>
+              </button>
+            ) : null}
+          </div>
+        </form>
       </div>
 
       {/* Rebrickable API Key */}

@@ -267,6 +267,37 @@ export async function deleteUserSetStorage(setId: string): Promise<void> {
   }
 }
 
+export async function getAllSetsStorage(): Promise<UserSet[]> {
+  const db = await getDb();
+  if (db) {
+    return db.userSets.toArray();
+  }
+  return readLs<UserSet[]>(LS_SETS, []);
+}
+
+export async function replaceLocalDataFromCloud(params: {
+  profiles: Profile[];
+  activeProfileId: string;
+  sets: UserSet[];
+}): Promise<void> {
+  const db = await getDb();
+  if (db) {
+    await db.transaction('rw', db.profiles, db.userSets, db.meta, async () => {
+      await db.profiles.clear();
+      await db.userSets.clear();
+      await db.profiles.bulkPut(params.profiles);
+      if (params.sets.length > 0) {
+        await db.userSets.bulkPut(params.sets);
+      }
+      await db.meta.put({ key: 'activeProfileId', value: params.activeProfileId });
+    });
+  } else {
+    writeLs(LS_PROFILES, params.profiles);
+    writeLs(LS_SETS, params.sets);
+    writeLs(LS_ACTIVE_PROFILE, params.activeProfileId);
+  }
+}
+
 export async function getCachedSetTemplate(
   setNum: string
 ): Promise<CachedSetTemplate | undefined> {

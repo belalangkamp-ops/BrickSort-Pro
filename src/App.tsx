@@ -1,20 +1,36 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   clearCachedTemplates,
   DEFAULT_SETTINGS,
   deleteProfileStorage,
   deleteUserSetStorage,
+  getAllSetsStorage,
   getCachedTemplateCount,
   getSetsForProfile,
   initializeStorage,
+  replaceLocalDataFromCloud,
   saveProfile,
   saveSettings,
   saveUserSet,
   saveUserSetsBulk,
   setActiveProfileIdStorage,
 } from './db/storage';
+import {
+  checkUsernameAvailable,
+  fetchAccountProfile,
+  getCurrentSession,
+  loadCloudAppData,
+  logoutAccount,
+  saveCloudAppData,
+} from './services/accountService';
 import { fetchLegoBuildingInstructions } from './services/legoInstructionsApi';
 import { fetchRebrickableSetTemplate } from './services/rebrickableApi';
+import { getSupabaseClient, isSupabaseConfigured } from './services/supabaseClient';
+import type {
+  AccountProfile,
+  AccountState,
+  AuthModalTab,
+} from './types/account';
 import type {
   AppSettings,
   AppTab,
@@ -24,6 +40,11 @@ import type {
   UndoAction,
   UserSet,
 } from './types/bricks';
+import {
+  RESERVED_USERNAME_ERROR,
+  serializeBrickSortAppData,
+  summarizeAppData,
+} from './utils/accountLogic';
 import { playAcceptChime, playUndoTone } from './utils/audioSpeech';
 import {
   clearStoredRebrickableApiKey,
@@ -34,6 +55,7 @@ import {
   calculateGlobalStats,
   reorderSetPriorities,
 } from './utils/sortingLogic';
+import { AuthModal } from './components/AuthModal';
 import { GlobalProgressHeader } from './components/GlobalProgressHeader';
 import { ProfilesView } from './components/ProfilesView';
 import { ScannerView } from './components/ScannerView';
@@ -42,6 +64,20 @@ import { SetsView } from './components/SetsView';
 import { SettingsView } from './components/SettingsView';
 import { TopNav } from './components/TopNav';
 import { UnlockAccessModal } from './components/UnlockAccessModal';
+
+const INITIAL_ACCOUNT_STATE: AccountState = {
+  isConfigured: false,
+  isInitializing: true,
+  userId: null,
+  email: null,
+  profile: null,
+  needsUsernameSetup: false,
+  syncStatus: 'offline',
+  lastSyncedAt: null,
+  syncError: null,
+  cloudSetCount: null,
+  cloudPartsFound: null,
+};
 
 function createId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -68,6 +104,17 @@ export default function App() {
   const [addSetError, setAddSetError] = useState<string | null>(null);
   const [addSetSuccess, setAddSetSuccess] = useState<string | null>(null);
   const [unlockedApiKey, setUnlockedApiKey] = useState<string>('');
+
+  const [account, setAccount] = useState<AccountState>(INITIAL_ACCOUNT_STATE);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authModalTab, setAuthModalTab] = useState<AuthModalTab>('login');
+  const [supabaseConfigEpoch, setSupabaseConfigEpoch] = useState(0);
+  const [syncDirtyCounter, setSyncDirtyCounter] = useState(0);
+
+  const skipNextAutoSyncRef = useRef(false);
+  const markSyncDirty = useCallback(() => {
+    setSyncDirtyCounter((c) => c + 1);
+  }, []);
 
   // Sync theme class on <html>
   useEffect(() => {
@@ -163,6 +210,234 @@ export default function App() {
       }
       return next;
     });
+    const keys = Object.keys(patch);
+    if (keys.some((k) => k !== 'customRebrickableKey')) {
+      markSyncDirty();
+    }
+  }, [markSyncDirty]);
+
+  const hydrateAndSyncForUser = useCallback(
+    async (params: {
+      userId: string;
+      email: string | null;
+      profile: AccountProfile | null;
+      isNewRegistration: boolean;
+    }) => {
+      setAccount((prev) => ({
+        ...prev,
+        isConfigured: true,
+        isInitializing: false,
+        userId: params.userId,
+        email: params.email ?? prev.email,
+        profile: params.profile,
+        needsUsernameSetup: !params.profile,
+        syncStatus: 'loading',
+        syncError: null,
+      }));
+
+      if (!params.profile) {
+        return;
+      }
+
+      const cloud = await loadCloudAppData(params.userId);
+      if (cloud.error) {
+        setAccount((prev) => ({
+          ...prev,
+          syncStatus: 'error',
+          syncError: cloud.error || null,
+        }));
+        return;
+      }
+
+      if (cloud.validatedData && !params.isNewRegistration) {
+        // Hydrate local browser storage + React state from central app_data
+        const data = cloud.validatedData;
+        skipNextAutoSyncRef.current = true;
+        await replaceLocalDataFromCloud({
+          profiles: data.profiles,
+          activeProfileId: data.activeProfileId,
+          sets: data.sets,
+        });
+        setProfiles(data.profiles);
+        setActiveProfileId(data.activeProfileId);
+        const activeSets = data.sets
+          .filter((s) => s.profileId === data.activeProfileId)
+          .sort((a, b) => a.priority - b.priority);
+        setSets(activeSets);
+        setSelectedSetId(null);
+        setUndoStack([]);
+        setSettings((prev) => {
+          const merged: AppSettings = {
+            ...prev,
+            ...data.settings,
+            customRebrickableKey: prev.customRebrickableKey,
+          };
+          void saveSettings(merged);
+          return merged;
+        });
+
+        const summary = summarizeAppData(data);
+        setAccount((prev) => ({
+          ...prev,
+          syncStatus: 'synced',
+          lastSyncedAt: cloud.record?.updated_at || data.syncedAt,
+          cloudSetCount: summary.setCount,
+          cloudPartsFound: summary.partsFound,
+          syncError: null,
+        }));
+      } else {
+        // First login or fresh registration: push current local BrickSort Pro data into app_data
+        const allSets = await getAllSetsStorage();
+        const payload = serializeBrickSortAppData({
+          profiles,
+          activeProfileId: activeProfileId || profiles[0]?.id || '',
+          allSets,
+          settings,
+        });
+        const saved = await saveCloudAppData(params.userId, payload);
+        const summary = summarizeAppData(payload);
+        setAccount((prev) => ({
+          ...prev,
+          syncStatus: saved.error ? 'error' : 'synced',
+          lastSyncedAt: saved.updatedAt || payload.syncedAt,
+          cloudSetCount: saved.error ? prev.cloudSetCount : summary.setCount,
+          cloudPartsFound: saved.error ? prev.cloudPartsFound : summary.partsFound,
+          syncError: saved.error || null,
+        }));
+      }
+    },
+    [activeProfileId, profiles, settings]
+  );
+
+  // Initialize Supabase auth session & listen to changes
+  useEffect(() => {
+    if (!isReady) return;
+    let active = true;
+
+    const configured = isSupabaseConfigured();
+    if (!configured) {
+      setAccount({
+        ...INITIAL_ACCOUNT_STATE,
+        isConfigured: false,
+        isInitializing: false,
+      });
+      return;
+    }
+
+    const supabase = getSupabaseClient();
+    if (!supabase) return;
+
+    setAccount((prev) => ({
+      ...prev,
+      isConfigured: true,
+      isInitializing: true,
+    }));
+
+    getCurrentSession().then(async (session) => {
+      if (!active) return;
+      if (!session?.user) {
+        setAccount({
+          ...INITIAL_ACCOUNT_STATE,
+          isConfigured: true,
+          isInitializing: false,
+        });
+        return;
+      }
+
+      const profile = await fetchAccountProfile(session.user.id);
+      if (!active) return;
+      await hydrateAndSyncForUser({
+        userId: session.user.id,
+        email: session.user.email ?? null,
+        profile,
+        isNewRegistration: false,
+      });
+    });
+
+    const { data: listener } = supabase.auth.onAuthStateChange(
+      (event, session) => {
+        if (!active) return;
+        if (event === 'SIGNED_OUT' || !session?.user) {
+          setAccount({
+            ...INITIAL_ACCOUNT_STATE,
+            isConfigured: true,
+            isInitializing: false,
+          });
+        }
+      }
+    );
+
+    return () => {
+      active = false;
+      listener.subscription.unsubscribe();
+    };
+  }, [isReady, supabaseConfigEpoch]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleSyncNow = useCallback(async () => {
+    if (!account.userId || !account.profile) return;
+    setAccount((prev) => ({ ...prev, syncStatus: 'syncing', syncError: null }));
+    const allSets = await getAllSetsStorage();
+    const payload = serializeBrickSortAppData({
+      profiles,
+      activeProfileId: activeProfileId || profiles[0]?.id || '',
+      allSets,
+      settings,
+    });
+    const res = await saveCloudAppData(account.userId, payload);
+    const summary = summarizeAppData(payload);
+    setAccount((prev) => ({
+      ...prev,
+      syncStatus: res.error ? 'error' : 'synced',
+      lastSyncedAt: res.updatedAt || prev.lastSyncedAt,
+      cloudSetCount: res.error ? prev.cloudSetCount : summary.setCount,
+      cloudPartsFound: res.error ? prev.cloudPartsFound : summary.partsFound,
+      syncError: res.error || null,
+    }));
+  }, [account.profile, account.userId, activeProfileId, profiles, settings]);
+
+  // Debounced auto-sync when logged in and app data changes
+  useEffect(() => {
+    if (syncDirtyCounter === 0) return;
+    if (!account.userId || !account.profile) return;
+    if (skipNextAutoSyncRef.current) {
+      skipNextAutoSyncRef.current = false;
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      void handleSyncNow();
+    }, 1200);
+
+    return () => window.clearTimeout(timer);
+  }, [account.profile, account.userId, handleSyncNow, syncDirtyCounter]);
+
+  const handleCheckOfflineUsername = useCallback(
+    async (name: string): Promise<{ allowed: boolean; message?: string }> => {
+      const check = await checkUsernameAvailable(name);
+      if (check.status === 'taken') {
+        return { allowed: false, message: RESERVED_USERNAME_ERROR };
+      }
+      if (check.status === 'invalid') {
+        return { allowed: false, message: check.message };
+      }
+      // If Supabase is unconfigured or offline, let user work locally without blocking
+      return { allowed: true };
+    },
+    []
+  );
+
+  const handleOpenAuthModal = useCallback((tab: AuthModalTab) => {
+    setAuthModalTab(tab);
+    setAuthModalOpen(true);
+  }, []);
+
+  const handleLogout = useCallback(async () => {
+    await logoutAccount();
+    setAccount({
+      ...INITIAL_ACCOUNT_STATE,
+      isConfigured: isSupabaseConfigured(),
+      isInitializing: false,
+    });
   }, []);
 
   const handleUnlockWithKey = useCallback(
@@ -195,7 +470,8 @@ export default function App() {
     await setActiveProfileIdStorage(profileId);
     const loadedSets = await getSetsForProfile(profileId);
     setSets(loadedSets);
-  }, []);
+    markSyncDirty();
+  }, [markSyncDirty]);
 
   const handleCreateProfile = useCallback(async (name: string) => {
     const now = Date.now();
@@ -208,7 +484,8 @@ export default function App() {
     await saveProfile(newProfile);
     setProfiles((prev) => [...prev, newProfile]);
     await handleSwitchProfile(newProfile.id);
-  }, [handleSwitchProfile]);
+    markSyncDirty();
+  }, [handleSwitchProfile, markSyncDirty]);
 
   const handleRenameProfile = useCallback(
     async (profileId: string, newName: string) => {
@@ -219,8 +496,9 @@ export default function App() {
       setProfiles((prev) =>
         prev.map((p) => (p.id === profileId ? updated : p))
       );
+      markSyncDirty();
     },
-    [profiles]
+    [markSyncDirty, profiles]
   );
 
   const handleDeleteProfile = useCallback(
@@ -232,8 +510,9 @@ export default function App() {
       if (activeProfileId === profileId && remaining[0]) {
         await handleSwitchProfile(remaining[0].id);
       }
+      markSyncDirty();
     },
-    [activeProfileId, handleSwitchProfile, profiles]
+    [activeProfileId, handleSwitchProfile, markSyncDirty, profiles]
   );
 
   const handleExportProfile = useCallback(
@@ -296,8 +575,9 @@ export default function App() {
       setSets(importedSets.sort((a, b) => a.priority - b.priority));
       setSelectedSetId(null);
       setUndoStack([]);
+      markSyncDirty();
     },
-    []
+    [markSyncDirty]
   );
 
   const handleAddSet = useCallback(
@@ -338,6 +618,7 @@ export default function App() {
         await saveUserSet(newUserSet);
         setSets((prev) => [...prev, newUserSet]);
         setCachedTemplateCount(await getCachedTemplateCount());
+        markSyncDirty();
         setAddSetSuccess(
           `Set „${template.name}“ (${template.set_num}) mit ${template.parts.length} Teilepositionen hinzugefügt${fromCache ? ' (aus Offline-Cache)' : ''}.`
         );
@@ -353,6 +634,7 @@ export default function App() {
     },
     [
       activeProfileId,
+      markSyncDirty,
       sets,
       settings.customRebrickableKey,
       settings.useCorsProxyFallback,
@@ -364,8 +646,9 @@ export default function App() {
       const reordered = reorderSetPriorities(sets, setId, direction);
       setSets(reordered);
       await saveUserSetsBulk(reordered);
+      markSyncDirty();
     },
-    [sets]
+    [markSyncDirty, sets]
   );
 
   const handleToggleSetActive = useCallback(
@@ -375,8 +658,9 @@ export default function App() {
       const updated = { ...target, active: !target.active };
       setSets((prev) => prev.map((s) => (s.id === setId ? updated : s)));
       await saveUserSet(updated);
+      markSyncDirty();
     },
-    [sets]
+    [markSyncDirty, sets]
   );
 
   const handleDeleteSet = useCallback(
@@ -393,8 +677,9 @@ export default function App() {
       if (selectedSetId === setId) {
         setSelectedSetId(null);
       }
+      markSyncDirty();
     },
-    [selectedSetId, sets]
+    [markSyncDirty, selectedSetId, sets]
   );
 
   const handleAdjustPartQty = useCallback(
@@ -413,8 +698,9 @@ export default function App() {
 
       setSets((prev) => prev.map((s) => (s.id === setId ? updatedSet : s)));
       await saveUserSet(updatedSet);
+      markSyncDirty();
     },
-    [sets]
+    [markSyncDirty, sets]
   );
 
   const handleAcceptMatch = useCallback(
@@ -493,6 +779,8 @@ export default function App() {
         onSwitchProfile={handleSwitchProfile}
         theme={settings.theme}
         onToggleTheme={handleToggleTheme}
+        account={account}
+        onOpenAuthModal={handleOpenAuthModal}
       />
 
       <GlobalProgressHeader
@@ -547,6 +835,15 @@ export default function App() {
             activeProfileId={activeProfileId}
             activeProfileSets={sets}
             includeSpares={settings.includeSpares}
+            account={account}
+            onOpenAuthModal={handleOpenAuthModal}
+            onOpenUsernameSetup={() => {
+              setAuthModalTab('register');
+              setAuthModalOpen(true);
+            }}
+            onSyncNow={handleSyncNow}
+            onLogout={handleLogout}
+            onCheckOfflineUsername={handleCheckOfflineUsername}
             onSwitchProfile={handleSwitchProfile}
             onCreateProfile={handleCreateProfile}
             onRenameProfile={handleRenameProfile}
@@ -564,9 +861,25 @@ export default function App() {
             onUpdateSettings={handleUpdateSettings}
             onLockAccess={handleLockAccess}
             onClearTemplateCache={handleClearTemplateCache}
+            onSupabaseConfigChanged={() => setSupabaseConfigEpoch((e) => e + 1)}
           />
         ) : null}
       </main>
+
+      {authModalOpen ? (
+        <AuthModal
+          initialTab={authModalTab}
+          isConfigured={account.isConfigured}
+          needsUsernameSetup={account.needsUsernameSetup}
+          pendingUserId={account.userId}
+          onClose={() => setAuthModalOpen(false)}
+          onOpenSettings={() => setActiveTab('settings')}
+          onAuthSuccess={async (params) => {
+            await hydrateAndSyncForUser(params);
+            setAuthModalOpen(false);
+          }}
+        />
+      ) : null}
 
       {!unlockedApiKey ? (
         <UnlockAccessModal onUnlockWithKey={handleUnlockWithKey} />

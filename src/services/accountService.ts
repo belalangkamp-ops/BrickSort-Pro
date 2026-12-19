@@ -40,9 +40,11 @@ export async function checkUsernameAvailable(
     });
 
     if (error) {
+      console.error('[BrickSort Pro] is_username_available RPC error:', error);
+      const code = error.code ? `${error.code}: ` : '';
       return {
         status: 'error',
-        message: 'Benutzernamen-Prüfung fehlgeschlagen. Bitte später erneut versuchen.',
+        message: `Benutzernamen-Prüfung fehlgeschlagen (${code}${error.message}).`,
       };
     }
 
@@ -50,10 +52,14 @@ export async function checkUsernameAvailable(
       return { status: 'available' };
     }
     return { status: 'taken' };
-  } catch {
+  } catch (err) {
+    console.error('[BrickSort Pro] is_username_available network/exception error:', err);
     return {
       status: 'error',
-      message: 'Keine Verbindung zur Online-Namensprüfung.',
+      message:
+        err instanceof Error
+          ? `Keine Verbindung zur Online-Namensprüfung (${err.message}).`
+          : 'Keine Verbindung zur Online-Namensprüfung.',
     };
   }
 }
@@ -115,7 +121,12 @@ export async function fetchAccountProfile(
     .eq('id', userId)
     .maybeSingle();
 
-  if (error || !data) {
+  if (error) {
+    console.error('[BrickSort Pro] fetchAccountProfile error:', error);
+    return null;
+  }
+
+  if (!data) {
     return null;
   }
 
@@ -146,15 +157,20 @@ export async function upsertAccountProfile(
 
   const { data, error } = await supabase
     .from('profiles')
-    .insert({
-      id: userId,
-      username: validation.normalized,
-    })
+    .upsert(
+      {
+        id: userId,
+        username: validation.normalized,
+      },
+      { onConflict: 'id' }
+    )
     .select('id, username, username_lower, created_at')
     .single();
 
   if (error) {
-    return { error: mapAuthErrorToGerman(error.message) };
+    console.error('[BrickSort Pro] upsertAccountProfile error:', error);
+    const code = error.code ? ` (${error.code})` : '';
+    return { error: `${mapAuthErrorToGerman(error.message)}${code}` };
   }
 
   return { profile: data as AccountProfile };
@@ -390,10 +406,12 @@ export async function loadCloudAppData(userId: string): Promise<{
     .maybeSingle();
 
   if (error) {
+    console.error('[BrickSort Pro] loadCloudAppData error:', error);
+    const code = error.code ? `${error.code}: ` : '';
     return {
       record: null,
       validatedData: null,
-      error: 'Cloud-Daten konnten nicht geladen werden.',
+      error: `Cloud-Daten konnten nicht geladen werden (${code}${error.message}).`,
     };
   }
 
@@ -432,7 +450,11 @@ export async function saveCloudAppData(
     .single();
 
   if (error) {
-    return { error: 'Synchronisierung fehlgeschlagen. Bitte später erneut versuchen.' };
+    console.error('[BrickSort Pro] saveCloudAppData error:', error);
+    const code = error.code ? `${error.code}: ` : '';
+    return {
+      error: `Synchronisierung fehlgeschlagen (${code}${error.message}).`,
+    };
   }
 
   return { updatedAt: data?.updated_at };

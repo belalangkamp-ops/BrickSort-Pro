@@ -231,7 +231,7 @@ export default function App() {
         email: params.email ?? prev.email,
         profile: params.profile,
         needsUsernameSetup: !params.profile,
-        syncStatus: 'loading',
+        syncStatus: params.profile ? 'loading' : 'idle',
         syncError: null,
       }));
 
@@ -239,70 +239,82 @@ export default function App() {
         return;
       }
 
-      const cloud = await loadCloudAppData(params.userId);
-      if (cloud.error) {
+      try {
+        const cloud = await loadCloudAppData(params.userId);
+        if (cloud.error) {
+          setAccount((prev) => ({
+            ...prev,
+            syncStatus: 'error',
+            syncError: cloud.error || null,
+          }));
+          return;
+        }
+
+        if (cloud.validatedData && !params.isNewRegistration) {
+          // Hydrate local browser storage + React state from central app_data
+          const data = cloud.validatedData;
+          skipNextAutoSyncRef.current = true;
+          await replaceLocalDataFromCloud({
+            profiles: data.profiles,
+            activeProfileId: data.activeProfileId,
+            sets: data.sets,
+          });
+          setProfiles(data.profiles);
+          setActiveProfileId(data.activeProfileId);
+          const activeSets = data.sets
+            .filter((s) => s.profileId === data.activeProfileId)
+            .sort((a, b) => a.priority - b.priority);
+          setSets(activeSets);
+          setSelectedSetId(null);
+          setUndoStack([]);
+          setSettings((prev) => {
+            const merged: AppSettings = {
+              ...prev,
+              ...data.settings,
+              customRebrickableKey: prev.customRebrickableKey,
+            };
+            void saveSettings(merged);
+            return merged;
+          });
+
+          const summary = summarizeAppData(data);
+          setAccount((prev) => ({
+            ...prev,
+            syncStatus: 'synced',
+            lastSyncedAt: cloud.record?.updated_at || data.syncedAt,
+            cloudSetCount: summary.setCount,
+            cloudPartsFound: summary.partsFound,
+            syncError: null,
+          }));
+        } else {
+          // First login or fresh registration: push current local BrickSort Pro data into app_data
+          const allSets = await getAllSetsStorage();
+          const payload = serializeBrickSortAppData({
+            profiles,
+            activeProfileId: activeProfileId || profiles[0]?.id || '',
+            allSets,
+            settings,
+          });
+          const saved = await saveCloudAppData(params.userId, payload);
+          const summary = summarizeAppData(payload);
+          setAccount((prev) => ({
+            ...prev,
+            syncStatus: saved.error ? 'error' : 'synced',
+            lastSyncedAt: saved.updatedAt || payload.syncedAt,
+            cloudSetCount: saved.error ? prev.cloudSetCount : summary.setCount,
+            cloudPartsFound: saved.error ? prev.cloudPartsFound : summary.partsFound,
+            syncError: saved.error || null,
+          }));
+        }
+      } catch (err) {
+        console.error('[BrickSort Pro] hydrateAndSyncForUser error:', err);
         setAccount((prev) => ({
           ...prev,
           syncStatus: 'error',
-          syncError: cloud.error || null,
-        }));
-        return;
-      }
-
-      if (cloud.validatedData && !params.isNewRegistration) {
-        // Hydrate local browser storage + React state from central app_data
-        const data = cloud.validatedData;
-        skipNextAutoSyncRef.current = true;
-        await replaceLocalDataFromCloud({
-          profiles: data.profiles,
-          activeProfileId: data.activeProfileId,
-          sets: data.sets,
-        });
-        setProfiles(data.profiles);
-        setActiveProfileId(data.activeProfileId);
-        const activeSets = data.sets
-          .filter((s) => s.profileId === data.activeProfileId)
-          .sort((a, b) => a.priority - b.priority);
-        setSets(activeSets);
-        setSelectedSetId(null);
-        setUndoStack([]);
-        setSettings((prev) => {
-          const merged: AppSettings = {
-            ...prev,
-            ...data.settings,
-            customRebrickableKey: prev.customRebrickableKey,
-          };
-          void saveSettings(merged);
-          return merged;
-        });
-
-        const summary = summarizeAppData(data);
-        setAccount((prev) => ({
-          ...prev,
-          syncStatus: 'synced',
-          lastSyncedAt: cloud.record?.updated_at || data.syncedAt,
-          cloudSetCount: summary.setCount,
-          cloudPartsFound: summary.partsFound,
-          syncError: null,
-        }));
-      } else {
-        // First login or fresh registration: push current local BrickSort Pro data into app_data
-        const allSets = await getAllSetsStorage();
-        const payload = serializeBrickSortAppData({
-          profiles,
-          activeProfileId: activeProfileId || profiles[0]?.id || '',
-          allSets,
-          settings,
-        });
-        const saved = await saveCloudAppData(params.userId, payload);
-        const summary = summarizeAppData(payload);
-        setAccount((prev) => ({
-          ...prev,
-          syncStatus: saved.error ? 'error' : 'synced',
-          lastSyncedAt: saved.updatedAt || payload.syncedAt,
-          cloudSetCount: saved.error ? prev.cloudSetCount : summary.setCount,
-          cloudPartsFound: saved.error ? prev.cloudPartsFound : summary.partsFound,
-          syncError: saved.error || null,
+          syncError:
+            err instanceof Error
+              ? err.message
+              : 'Synchronisierung fehlgeschlagen.',
         }));
       }
     },
@@ -333,26 +345,41 @@ export default function App() {
       isInitializing: true,
     }));
 
-    getCurrentSession().then(async (session) => {
-      if (!active) return;
-      if (!session?.user) {
-        setAccount({
-          ...INITIAL_ACCOUNT_STATE,
+    getCurrentSession()
+      .then(async (session) => {
+        if (!active) return;
+        if (!session?.user) {
+          setAccount({
+            ...INITIAL_ACCOUNT_STATE,
+            isConfigured: true,
+            isInitializing: false,
+          });
+          return;
+        }
+
+        const profile = await fetchAccountProfile(session.user.id);
+        if (!active) return;
+        await hydrateAndSyncForUser({
+          userId: session.user.id,
+          email: session.user.email ?? null,
+          profile,
+          isNewRegistration: false,
+        });
+      })
+      .catch((err) => {
+        console.error('[BrickSort Pro] getCurrentSession init error:', err);
+        if (!active) return;
+        setAccount((prev) => ({
+          ...prev,
           isConfigured: true,
           isInitializing: false,
-        });
-        return;
-      }
-
-      const profile = await fetchAccountProfile(session.user.id);
-      if (!active) return;
-      await hydrateAndSyncForUser({
-        userId: session.user.id,
-        email: session.user.email ?? null,
-        profile,
-        isNewRegistration: false,
+          syncStatus: 'error',
+          syncError:
+            err instanceof Error
+              ? err.message
+              : 'Konto-Initialisierung fehlgeschlagen.',
+        }));
       });
-    });
 
     const { data: listener } = supabase.auth.onAuthStateChange(
       (event, session) => {
@@ -376,23 +403,35 @@ export default function App() {
   const handleSyncNow = useCallback(async () => {
     if (!account.userId || !account.profile) return;
     setAccount((prev) => ({ ...prev, syncStatus: 'syncing', syncError: null }));
-    const allSets = await getAllSetsStorage();
-    const payload = serializeBrickSortAppData({
-      profiles,
-      activeProfileId: activeProfileId || profiles[0]?.id || '',
-      allSets,
-      settings,
-    });
-    const res = await saveCloudAppData(account.userId, payload);
-    const summary = summarizeAppData(payload);
-    setAccount((prev) => ({
-      ...prev,
-      syncStatus: res.error ? 'error' : 'synced',
-      lastSyncedAt: res.updatedAt || prev.lastSyncedAt,
-      cloudSetCount: res.error ? prev.cloudSetCount : summary.setCount,
-      cloudPartsFound: res.error ? prev.cloudPartsFound : summary.partsFound,
-      syncError: res.error || null,
-    }));
+    try {
+      const allSets = await getAllSetsStorage();
+      const payload = serializeBrickSortAppData({
+        profiles,
+        activeProfileId: activeProfileId || profiles[0]?.id || '',
+        allSets,
+        settings,
+      });
+      const res = await saveCloudAppData(account.userId, payload);
+      const summary = summarizeAppData(payload);
+      setAccount((prev) => ({
+        ...prev,
+        syncStatus: res.error ? 'error' : 'synced',
+        lastSyncedAt: res.updatedAt || prev.lastSyncedAt,
+        cloudSetCount: res.error ? prev.cloudSetCount : summary.setCount,
+        cloudPartsFound: res.error ? prev.cloudPartsFound : summary.partsFound,
+        syncError: res.error || null,
+      }));
+    } catch (err) {
+      console.error('[BrickSort Pro] handleSyncNow error:', err);
+      setAccount((prev) => ({
+        ...prev,
+        syncStatus: 'error',
+        syncError:
+          err instanceof Error
+            ? err.message
+            : 'Synchronisierung fehlgeschlagen.',
+      }));
+    }
   }, [account.profile, account.userId, activeProfileId, profiles, settings]);
 
   // Debounced auto-sync when logged in and app data changes

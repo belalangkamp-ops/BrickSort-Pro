@@ -79,22 +79,42 @@ export function validatePassword(raw: string): {
   return { valid: true };
 }
 
-export function isValidSupabaseUrl(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (!trimmed) return false;
+export function cleanSupabaseKey(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.trim().replace(/^["']|["']$/g, '').trim();
+}
+
+export function normalizeSupabaseUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw.trim().replace(/^["']|["']$/g, '').trim();
+  if (!cleaned) return '';
   try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol === 'https:') return true;
-    if (
+    const parsed = new URL(cleaned);
+    const isHttps = parsed.protocol === 'https:';
+    const isLocalHttp =
       parsed.protocol === 'http:' &&
-      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
-    ) {
-      return true;
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
+    if (!isHttps && !isLocalHttp) {
+      return '';
     }
-    return false;
+
+    // Remove trailing slashes and accidental Supabase service subpaths
+    // (e.g. /rest/v1, /auth/v1, /storage/v1, /realtime/v1, /functions/v1)
+    let pathname = parsed.pathname.replace(/\/+$/, '');
+    const serviceSuffixRegex = /\/(rest|auth|storage|realtime|functions)\/v\d+$/i;
+    while (serviceSuffixRegex.test(pathname)) {
+      pathname = pathname.replace(serviceSuffixRegex, '').replace(/\/+$/, '');
+    }
+
+    // Drop accidental query strings / hashes so createClient builds clean endpoints
+    return `${parsed.origin}${pathname}`;
   } catch {
-    return false;
+    return '';
   }
+}
+
+export function isValidSupabaseUrl(raw: string): boolean {
+  return Boolean(normalizeSupabaseUrl(raw));
 }
 
 export function isSafeHttpUrl(value: unknown): string | null {

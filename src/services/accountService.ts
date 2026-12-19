@@ -77,8 +77,7 @@ export async function testSupabaseConnection(): Promise<{
     if (error) {
       return {
         ok: false,
-        message:
-          'Verbindung erreicht, aber die SQL-Funktion is_username_available fehlt noch. Bitte führe das SQL-Setup-Skript aus.',
+        message: `Supabase-Fehler (${error.code || 'RPC'}): ${error.message}`,
       };
     }
     return {
@@ -346,7 +345,10 @@ export async function loginWithGoogle(): Promise<{ error?: string }> {
     };
   }
 
-  const redirectTo = `${window.location.origin}${window.location.pathname}`;
+  const normalizedPath = window.location.pathname.endsWith('/')
+    ? window.location.pathname
+    : `${window.location.pathname}/`;
+  const redirectTo = `${window.location.origin}${normalizedPath}`;
   const { error } = await supabase.auth.signInWithOAuth({
     provider: 'google',
     options: {

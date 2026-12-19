@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  cleanSupabaseKey,
   isSafeHttpUrl,
   isValidSupabaseUrl,
   mapAuthErrorToGerman,
+  normalizeSupabaseUrl,
   serializeBrickSortAppData,
   stripPrivateSettings,
   summarizeAppData,
@@ -35,8 +37,38 @@ test('validateEmail and validatePassword reject invalid inputs', () => {
   assert.equal(validatePassword('123456').valid, true);
 });
 
-test('isValidSupabaseUrl and isSafeHttpUrl reject unsafe schemes', () => {
+test('normalizeSupabaseUrl strips /rest/v1, /auth/v1, /storage/v1, quotes, slashes, and query strings', () => {
+  assert.equal(
+    normalizeSupabaseUrl('https://oacxtgikzmuqvakdvsoo.supabase.co/rest/v1'),
+    'https://oacxtgikzmuqvakdvsoo.supabase.co'
+  );
+  assert.equal(
+    normalizeSupabaseUrl('https://oacxtgikzmuqvakdvsoo.supabase.co/rest/v1/'),
+    'https://oacxtgikzmuqvakdvsoo.supabase.co'
+  );
+  assert.equal(
+    normalizeSupabaseUrl('https://oacxtgikzmuqvakdvsoo.supabase.co/auth/v1/'),
+    'https://oacxtgikzmuqvakdvsoo.supabase.co'
+  );
+  assert.equal(
+    normalizeSupabaseUrl('https://oacxtgikzmuqvakdvsoo.supabase.co/storage/v1'),
+    'https://oacxtgikzmuqvakdvsoo.supabase.co'
+  );
+  assert.equal(
+    normalizeSupabaseUrl('  "https://oacxtgikzmuqvakdvsoo.supabase.co/functions/v1/?apikey=abc#frag"  '),
+    'https://oacxtgikzmuqvakdvsoo.supabase.co'
+  );
+  assert.equal(
+    normalizeSupabaseUrl('https://proxy.example.com/supabase/rest/v1/'),
+    'https://proxy.example.com/supabase'
+  );
+  assert.equal(
+    cleanSupabaseKey('  "sb_publishable_1234567890"  '),
+    'sb_publishable_1234567890'
+  );
+
   assert.equal(isValidSupabaseUrl('https://abcdef.supabase.co'), true);
+  assert.equal(isValidSupabaseUrl('https://abcdef.supabase.co/rest/v1'), true);
   assert.equal(isValidSupabaseUrl('http://localhost:54321'), true);
   assert.equal(isValidSupabaseUrl('http://evil.example.com'), false);
   assert.equal(isValidSupabaseUrl('javascript:alert(1)'), false);

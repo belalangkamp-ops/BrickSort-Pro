@@ -54,9 +54,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     e.preventDefault();
     setSupabaseStatus(null);
     try {
-      saveSupabaseRuntimeConfig(supabaseUrl, supabaseAnonKey);
+      const saved = saveSupabaseRuntimeConfig(supabaseUrl, supabaseAnonKey);
+      setSupabaseUrl(saved.url);
+      setSupabaseAnonKey(saved.anonKey);
       onSupabaseConfigChanged();
-      if (supabaseUrl.trim() && supabaseAnonKey.trim()) {
+      if (saved.url && saved.anonKey) {
         setIsTestingSupabase(true);
         const testRes = await testSupabaseConnection();
         setSupabaseStatus({

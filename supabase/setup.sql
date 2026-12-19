@@ -81,7 +81,16 @@ create trigger on_auth_user_created
   for each row
   execute function public.handle_new_auth_user();
 
--- 6. Row Level Security (RLS) aktivieren
+-- 6. Schema- & Tabellen-Rechte explizit setzen (verhindert 42501 "permission denied for table ...")
+grant usage on schema public to anon, authenticated;
+
+revoke all on table public.profiles from anon;
+revoke all on table public.app_data from anon;
+
+grant select, insert, update on table public.profiles to authenticated;
+grant select, insert, update, delete on table public.app_data to authenticated;
+
+-- 7. Row Level Security (RLS) aktivieren
 alter table public.profiles enable row level security;
 alter table public.app_data enable row level security;
 
@@ -139,7 +148,7 @@ create policy "app_data_delete_own"
   to authenticated
   using (auth.uid() = user_id);
 
--- 7. Sichere Read-Only-RPC-Funktion: is_username_available(name)
+-- 8. Sichere Read-Only-RPC-Funktion: is_username_available(name)
 --    Gibt ausschließlich true (frei) oder false (vergeben/ungültig) zurück,
 --    ohne E-Mails, IDs oder andere Nutzerdaten preiszugeben.
 create or replace function public.is_username_available(name text)
@@ -161,3 +170,6 @@ $$;
 
 revoke all on function public.is_username_available(text) from public;
 grant execute on function public.is_username_available(text) to anon, authenticated;
+
+-- 9. PostgREST Schema-Cache sofort neu laden
+notify pgrst, 'reload schema';

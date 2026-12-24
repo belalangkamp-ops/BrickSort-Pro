@@ -29,6 +29,12 @@ import {
   formatGermanPercent,
   matchBrickognizeItems,
 } from '../utils/sortingLogic';
+import {
+  extractDominantBrickColor,
+  parseHexRgb,
+  rgbToHex,
+  type RgbColor,
+} from '../utils/colorDetection';
 import { recognizeBrickImage } from '../services/brickognizeApi';
 import { speakText } from '../utils/audioSpeech';
 import { PartImage } from './PartImage';
@@ -61,6 +67,50 @@ const SAMPLE_TEST_BRICKS = [
 
 const DIFF_W = 160;
 const DIFF_H = 120;
+
+async function extractColorFromImageUrl(
+  imageUrl: string
+): Promise<RgbColor | null> {
+  if (typeof document === 'undefined' || !imageUrl) return null;
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.crossOrigin = 'anonymous';
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Image load failed'));
+      el.src = imageUrl;
+    });
+
+    const maxDim = 160;
+    const w = Math.max(
+      16,
+      Math.round(
+        img.naturalWidth >= img.naturalHeight
+          ? maxDim
+          : (img.naturalWidth / Math.max(1, img.naturalHeight)) * maxDim
+      )
+    );
+    const h = Math.max(
+      16,
+      Math.round(
+        img.naturalHeight >= img.naturalWidth
+          ? maxDim
+          : (img.naturalHeight / Math.max(1, img.naturalWidth)) * maxDim
+      )
+    );
+
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.drawImage(img, 0, 0, w, h);
+    const data = ctx.getImageData(0, 0, w, h).data;
+    return extractDominantBrickColor({ imageData: data, width: w, height: h });
+  } catch {
+    return null;
+  }
+}
 
 export const ScannerView: React.FC<ScannerViewProps> = ({
   sets,
@@ -211,7 +261,11 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   );
 
   const runRecognitionOnBlob = useCallback(
-    async (blob: Blob, previewDataUrl: string) => {
+    async (
+      blob: Blob,
+      previewDataUrl: string,
+      precomputedColor?: RgbColor | null
+    ) => {
       if (isAnalyzingRef.current) return;
       isAnalyzingRef.current = true;
       isLockedRef.current = true;
@@ -219,10 +273,13 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       setScanError(null);
 
       try {
-        const items = await recognizeBrickImage(
-          blob,
-          settings.useCorsProxyFallback
-        );
+        const [items, detectedColor] = await Promise.all([
+          recognizeBrickImage(blob, settings.useCorsProxyFallback),
+          precomputedColor !== undefined
+            ? Promise.resolve(precomputedColor)
+            : extractColorFromImageUrl(previewDataUrl),
+        ]);
+
         if (items.length === 0) {
           setScanError(
             'Brickognize hat keinen Stein erkannt. Bitte Stein neu platzieren oder erneut scannen.'
@@ -235,7 +292,9 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         const matched = matchBrickognizeItems(
           items,
           sets,
-          settings.includeSpares
+          settings.includeSpares,
+          undefined,
+          detectedColor
         );
 
         const result: ScanMatchResult = {
@@ -245,6 +304,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           selectedCandidateIndex: 0,
           isSurplus: matched.candidates.length === 0,
           capturedDataUrl: previewDataUrl,
+          detectedColorHex: detectedColor ? rgbToHex(detectedColor) : null,
           timestamp: Date.now(),
         };
 
@@ -285,13 +345,34 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     if (!ctx) return;
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
 
+    // Extract brick color at calibrated background dimensions (DIFF_W x DIFF_H)
+    let detectedColor: RgbColor | null = null;
+    let diffCanvas = diffCanvasRef.current;
+    if (!diffCanvas) {
+      diffCanvas = document.createElement('canvas');
+      diffCanvas.width = DIFF_W;
+      diffCanvas.height = DIFF_H;
+      diffCanvasRef.current = diffCanvas;
+    }
+    const diffCtx = diffCanvas.getContext('2d', { willReadFrequently: true });
+    if (diffCtx) {
+      diffCtx.drawImage(video, 0, 0, DIFF_W, DIFF_H);
+      const frameBytes = diffCtx.getImageData(0, 0, DIFF_W, DIFF_H).data;
+      detectedColor = extractDominantBrickColor({
+        imageData: frameBytes,
+        width: DIFF_W,
+        height: DIFF_H,
+        bgData: bgFrameRef.current,
+      });
+    }
+
     const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
     const blob = await new Promise<Blob | null>((resolve) =>
       canvas!.toBlob(resolve, 'image/jpeg', 0.9)
     );
     if (!blob) return;
 
-    await runRecognitionOnBlob(blob, dataUrl);
+    await runRecognitionOnBlob(blob, dataUrl, detectedColor);
   }, [runRecognitionOnBlob]);
 
   const handleCalibrateBackground = useCallback(() => {
@@ -448,11 +529,13 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
   const handleSwitchDesignId = (item: BrickognizeItem) => {
     if (!scanResult) return;
+    const detectedColor = parseHexRgb(scanResult.detectedColorHex);
     const rematched = matchBrickognizeItems(
       scanResult.topItems,
       sets,
       settings.includeSpares,
-      item.id
+      item.id,
+      detectedColor
     );
     setScanResult({
       ...scanResult,
@@ -767,12 +850,28 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                 {/* Color / Set Candidates when > 1 open match exists */}
                 {scanResult.candidates.length > 1 ? (
                   <div className="space-y-2">
-                    <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                      Passende offene Farb- &amp; Set-Kandidaten ({scanResult.candidates.length})
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                      <span className="font-medium">
+                        Passende offene Farb- &amp; Set-Kandidaten ({scanResult.candidates.length})
+                      </span>
+                      {scanResult.detectedColorHex ? (
+                        <span
+                          data-testid="detected-color-hint"
+                          className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300"
+                        >
+                          <span
+                            className="w-3 h-3 rounded-full border border-black/25 dark:border-white/30"
+                            style={{ backgroundColor: `#${scanResult.detectedColorHex}` }}
+                            aria-hidden="true"
+                          />
+                          <span>Farbvorschlag vorausgewählt (bei Bedarf umstellen)</span>
+                        </span>
+                      ) : null}
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
                       {scanResult.candidates.map((cand, idx) => {
                         const isSel = idx === scanResult.selectedCandidateIndex;
+                        const isGuessedTop = idx === 0 && Boolean(scanResult.detectedColorHex);
                         return (
                           <button
                             key={`${cand.setId}__${cand.part.key}`}
@@ -799,8 +898,15 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                               style={{ backgroundColor: `#${cand.part.color_rgb}` }}
                             />
                             <div className="min-w-0 flex-1">
-                              <div className="text-xs font-semibold text-slate-900 dark:text-white truncate">
-                                {cand.part.color_name}
+                              <div className="flex items-center justify-between gap-1.5">
+                                <span className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                                  {cand.part.color_name}
+                                </span>
+                                {isGuessedTop ? (
+                                  <span className="text-[10px] font-semibold text-cyan-600 dark:text-cyan-400 shrink-0">
+                                    Vorschlag
+                                  </span>
+                                ) : null}
                               </div>
                               <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
                                 Haufen #{cand.set_priority} · {cand.remaining_qty} offen

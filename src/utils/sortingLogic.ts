@@ -5,6 +5,11 @@ import type {
   SetPartProgress,
   UserSet,
 } from '../types/bricks';
+import {
+  colorDistanceForBrickMatch,
+  parseHexRgb,
+  type RgbColor,
+} from './colorDetection';
 
 /**
  * Normalizes user-entered LEGO set numbers.
@@ -89,14 +94,19 @@ export function calculateGlobalStats(
 }
 
 /**
- * Strictly separates missing parts (found < needed) at the top and complete parts at the bottom.
+ * Strictly separates missing parts (found < needed), partially found parts (0 < found < needed),
+ * and complete parts (found >= needed).
  */
 export function partitionAndSortParts(
   parts: SetPartProgress[],
-  filter: 'all' | 'missing' | 'complete',
+  filter: 'all' | 'missing' | 'found' | 'complete',
   searchQuery: string,
   includeSpares: boolean
-): { missing: SetPartProgress[]; complete: SetPartProgress[] } {
+): {
+  missing: SetPartProgress[];
+  partialFound: SetPartProgress[];
+  complete: SetPartProgress[];
+} {
   const query = searchQuery.trim().toLowerCase();
 
   const filtered = parts.filter((part) => {
@@ -111,11 +121,15 @@ export function partitionAndSortParts(
   });
 
   const missing: SetPartProgress[] = [];
+  const partialFound: SetPartProgress[] = [];
   const complete: SetPartProgress[] = [];
 
   for (const part of filtered) {
     if (part.found_qty < part.needed_qty) {
       missing.push(part);
+      if (part.found_qty > 0) {
+        partialFound.push(part);
+      }
     } else {
       complete.push(part);
     }
@@ -130,26 +144,42 @@ export function partitionAndSortParts(
     return a.name.localeCompare(b.name, 'de');
   });
 
+  // Sort partially found by highest progress ratio / found count first, then name
+  partialFound.sort((a, b) => {
+    const ratioDiff = b.found_qty / b.needed_qty - a.found_qty / a.needed_qty;
+    if (Math.abs(ratioDiff) > 0.001) return ratioDiff;
+    const foundDiff = b.found_qty - a.found_qty;
+    if (foundDiff !== 0) return foundDiff;
+    const nameDiff = a.name.localeCompare(b.name, 'de');
+    if (nameDiff !== 0) return nameDiff;
+    return a.color_name.localeCompare(b.color_name, 'de');
+  });
+
   complete.sort((a, b) => a.name.localeCompare(b.name, 'de'));
 
   if (filter === 'missing') {
-    return { missing, complete: [] };
+    return { missing, partialFound: [], complete: [] };
+  }
+  if (filter === 'found') {
+    return { missing: [], partialFound, complete };
   }
   if (filter === 'complete') {
-    return { missing: [], complete };
+    return { missing: [], partialFound: [], complete };
   }
-  return { missing, complete };
+  return { missing, partialFound, complete };
 }
 
 /**
- * Matches Brickognize top-3 detected design IDs against all open parts across active sets,
- * ordered strictly by Set Priority (priority 1 first).
+ * Matches Brickognize top-3 detected design IDs against all open parts across active sets.
+ * When `detectedColor` is available and multiple color/set candidates exist, ranks closest color first
+ * (breaking near-ties strictly by Set Priority).
  */
 export function matchBrickognizeItems(
   items: BrickognizeItem[],
   sets: UserSet[],
   includeSpares = false,
-  preferredDesignId?: string
+  preferredDesignId?: string,
+  detectedColor?: RgbColor | null
 ): {
   topItems: BrickognizeItem[];
   activeDesignId: string;
@@ -187,6 +217,26 @@ export function matchBrickognizeItems(
         }
       }
     }
+
+    if (detectedColor && matches.length > 1) {
+      const scored = matches.map((candidate) => {
+        const parsed = parseHexRgb(candidate.part.color_rgb);
+        const distance = parsed
+          ? colorDistanceForBrickMatch(detectedColor, parsed)
+          : Number.POSITIVE_INFINITY;
+        return { candidate, distance };
+      });
+
+      scored.sort((a, b) => {
+        if (Math.abs(a.distance - b.distance) <= 2.5) {
+          return a.candidate.set_priority - b.candidate.set_priority;
+        }
+        return a.distance - b.distance;
+      });
+
+      return scored.map((entry) => entry.candidate);
+    }
+
     return matches;
   };
 

@@ -76,6 +76,27 @@ test('partitionAndSortParts always keeps missing parts above complete parts', ()
   assert.equal(withSpares.missing.length, 3);
 });
 
+test('partitionAndSortParts found filter shows partially found and complete parts, excluding 0-found parts', () => {
+  const parts: SetPartProgress[] = [
+    makePart({ key: 'zero', part_num: '3001', name: 'Zero Found', needed_qty: 8, found_qty: 0 }),
+    makePart({ key: 'partial', part_num: '3002', name: 'Standard Brick Partial', needed_qty: 8, found_qty: 4 }),
+    makePart({ key: 'done', part_num: '3003', name: 'Done Brick', needed_qty: 2, found_qty: 2 }),
+  ];
+
+  const foundRes = partitionAndSortParts(parts, 'found', '', false);
+  assert.equal(foundRes.missing.length, 0);
+  assert.equal(foundRes.partialFound.length, 1);
+  assert.equal(foundRes.partialFound[0].part_num, '3002');
+  assert.equal(foundRes.partialFound[0].found_qty, 4);
+  assert.equal(foundRes.complete.length, 1);
+  assert.equal(foundRes.complete[0].part_num, '3003');
+
+  const completeOnly = partitionAndSortParts(parts, 'complete', '', false);
+  assert.equal(completeOnly.partialFound.length, 0);
+  assert.equal(completeOnly.complete.length, 1);
+  assert.equal(completeOnly.complete[0].part_num, '3003');
+});
+
 test('calculateSetStats and calculateGlobalStats ignore spares by default and inactive sets', () => {
   const set1 = makeSet({
     id: 's1',
@@ -149,6 +170,85 @@ test('matchBrickognizeItems prioritizes lower priority number and open parts acr
   assert.equal(res.candidates[0].set_num, '7744-1');
   assert.equal(res.candidates[0].part.color_name, 'Red');
   assert.equal(res.candidates[1].set_num, '31120-1');
+});
+
+test('matchBrickognizeItems guesses closest matching color first while preserving set priority on tie', () => {
+  const setPrio1 = makeSet({
+    id: 's1',
+    set_num: '7744-1',
+    name: 'Police HQ',
+    priority: 1,
+    parts: [
+      makePart({
+        key: '3001__15__0',
+        part_num: '3001',
+        color_id: 15,
+        color_name: 'White',
+        color_rgb: 'FFFFFF',
+        needed_qty: 6,
+        found_qty: 1,
+      }),
+      makePart({
+        key: '3001__1__0',
+        part_num: '3001',
+        color_id: 1,
+        color_name: 'Blue',
+        color_rgb: '0055BF',
+        needed_qty: 6,
+        found_qty: 2,
+      }),
+      makePart({
+        key: '3001__4__0',
+        part_num: '3001',
+        color_id: 4,
+        color_name: 'Red',
+        color_rgb: 'C91A09',
+        needed_qty: 8,
+        found_qty: 3,
+      }),
+    ],
+  });
+  const setPrio2 = makeSet({
+    id: 's2',
+    set_num: '31120-1',
+    name: 'Medieval Castle',
+    priority: 2,
+    parts: [
+      makePart({
+        key: '3001__1__0',
+        part_num: '3001',
+        color_id: 1,
+        color_name: 'Blue',
+        color_rgb: '0055BF',
+        needed_qty: 4,
+        found_qty: 0,
+      }),
+    ],
+  });
+
+  // Scanned brick is Blue -> should pick Blue (Haufen #1 first, then Haufen #2 Blue), not White!
+  const blueGuess = matchBrickognizeItems(
+    [{ id: '3001', name: 'Brick 2 x 4', img_url: null, score: 0.92 }],
+    [setPrio1, setPrio2],
+    false,
+    undefined,
+    { r: 14, g: 90, b: 185 }
+  );
+
+  assert.equal(blueGuess.candidates[0].part.color_name, 'Blue');
+  assert.equal(blueGuess.candidates[0].set_priority, 1);
+  assert.equal(blueGuess.candidates[1].part.color_name, 'Blue');
+  assert.equal(blueGuess.candidates[1].set_priority, 2);
+
+  // Scanned brick is Red -> should pick Red even though White and Blue appeared earlier in parts array
+  const redGuess = matchBrickognizeItems(
+    [{ id: '3001', name: 'Brick 2 x 4', img_url: null, score: 0.92 }],
+    [setPrio1, setPrio2],
+    false,
+    undefined,
+    { r: 192, g: 30, b: 20 }
+  );
+  assert.equal(redGuess.candidates[0].part.color_name, 'Red');
 });
 
 test('reorderSetPriorities updates priorities cleanly', () => {

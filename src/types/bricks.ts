@@ -85,6 +85,7 @@ export interface ScanMatchResult {
   selectedCandidateIndex: number;
   isSurplus: boolean;
   capturedDataUrl: string;
+  detectedColorHex?: string | null;
   timestamp: number;
 }
 

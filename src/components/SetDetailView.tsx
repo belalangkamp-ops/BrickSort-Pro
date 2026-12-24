@@ -33,7 +33,7 @@ interface SetDetailViewProps {
   onAdjustPartQty: (setId: string, partKey: string, delta: number) => void;
 }
 
-type DetailFilter = 'all' | 'missing' | 'complete';
+type DetailFilter = 'all' | 'missing' | 'found' | 'complete';
 
 export const SetDetailView: React.FC<SetDetailViewProps> = ({
   userSet,
@@ -50,7 +50,21 @@ export const SetDetailView: React.FC<SetDetailViewProps> = ({
     [userSet.parts, includeSpares]
   );
 
-  const { missing, complete } = useMemo(
+  const tabCounts = useMemo(() => {
+    const summary = partitionAndSortParts(
+      userSet.parts,
+      'all',
+      search,
+      includeSpares
+    );
+    return {
+      missing: summary.missing.length,
+      found: summary.partialFound.length + summary.complete.length,
+      complete: summary.complete.length,
+    };
+  }, [userSet.parts, search, includeSpares]);
+
+  const { missing, partialFound, complete } = useMemo(
     () => partitionAndSortParts(userSet.parts, filter, search, includeSpares),
     [userSet.parts, filter, search, includeSpares]
   );
@@ -144,7 +158,9 @@ export const SetDetailView: React.FC<SetDetailViewProps> = ({
               className={`text-xs font-medium inline-flex items-center gap-1 ${
                 isCompletedRow
                   ? 'text-emerald-600 dark:text-emerald-400'
-                  : 'text-amber-600 dark:text-amber-400'
+                  : part.found_qty > 0
+                    ? 'text-cyan-600 dark:text-cyan-400'
+                    : 'text-amber-600 dark:text-amber-400'
               }`}
             >
               {isCompletedRow ? (
@@ -152,6 +168,8 @@ export const SetDetailView: React.FC<SetDetailViewProps> = ({
                   <CheckCircle2 className="w-3.5 h-3.5" />
                   <span>Komplett</span>
                 </>
+              ) : part.found_qty > 0 ? (
+                <span>Teilweise gefunden · {remaining} offen</span>
               ) : (
                 <span>{remaining} offen</span>
               )}
@@ -328,13 +346,14 @@ export const SetDetailView: React.FC<SetDetailViewProps> = ({
         <div
           role="tablist"
           aria-label="Teile-Filter"
-          className="inline-flex items-center gap-1 p-1 rounded-xl bg-slate-200/70 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 self-start"
+          className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-slate-200/70 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 self-start"
         >
           {(
             [
               { id: 'all', label: 'Alle' },
-              { id: 'missing', label: 'Noch fehlend' },
-              { id: 'complete', label: 'Komplett' },
+              { id: 'missing', label: `Noch fehlend (${tabCounts.missing})` },
+              { id: 'found', label: `Gefunden (${tabCounts.found})` },
+              { id: 'complete', label: `Komplett (${tabCounts.complete})` },
             ] as Array<{ id: DetailFilter; label: string }>
           ).map((tab) => (
             <button
@@ -343,7 +362,7 @@ export const SetDetailView: React.FC<SetDetailViewProps> = ({
               role="tab"
               aria-selected={filter === tab.id}
               onClick={() => setFilter(tab.id)}
-              className={`min-h-[38px] px-3.5 rounded-lg text-xs sm:text-sm font-medium transition-colors whitespace-nowrap ${
+              className={`min-h-[38px] px-3 sm:px-3.5 rounded-lg text-xs sm:text-sm font-medium transition-colors whitespace-nowrap ${
                 filter === tab.id
                   ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
@@ -379,8 +398,8 @@ export const SetDetailView: React.FC<SetDetailViewProps> = ({
         </div>
       </div>
 
-      {/* Missing Parts Section (ALWAYS AT TOP) */}
-      {filter !== 'complete' ? (
+      {/* Missing Parts Section (when 'all' or 'missing') */}
+      {filter === 'all' || filter === 'missing' ? (
         <section aria-label="Noch fehlende Teile" className="space-y-3">
           <div className="flex items-center justify-between">
             <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
@@ -402,11 +421,45 @@ export const SetDetailView: React.FC<SetDetailViewProps> = ({
         </section>
       ) : null}
 
-      {/* Completed Parts Section (AUTOMATICALLY BELOW) */}
+      {/* Partially Found Parts Section (when 'found') */}
+      {filter === 'found' ? (
+        <section aria-label="Teilweise gefundene Teile" className="space-y-3">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <h2 className="font-display text-base font-semibold text-cyan-700 dark:text-cyan-400">
+              Teilweise gefunden ({partialFound.length} Positionen)
+            </h2>
+            <span className="text-xs text-slate-500 dark:text-slate-400">
+              Bereits angescante / gezählte Teile, die noch nicht komplett sind
+            </span>
+          </div>
+
+          {partialFound.length === 0 && complete.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 p-6 text-center text-sm text-slate-500 dark:text-slate-400">
+              {search.trim()
+                ? 'Keine gefundenen Teile passend zur Suche entdeckt.'
+                : 'Noch keine Teile als gefunden markiert.'}
+            </div>
+          ) : partialFound.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 p-4 text-center text-xs sm:text-sm text-slate-500 dark:text-slate-400">
+              Keine teilweise gefundenen Positionen — alle gefundenen Positionen sind bereits komplett.
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {partialFound.map((part) => renderPartRow(part, false))}
+            </div>
+          )}
+        </section>
+      ) : null}
+
+      {/* Completed Parts Section */}
       {filter !== 'missing' && complete.length > 0 ? (
         <section
           aria-label="Bereits komplett"
-          className="space-y-3 pt-4 border-t border-slate-200 dark:border-slate-800"
+          className={`space-y-3 ${
+            filter === 'all' || filter === 'found'
+              ? 'pt-4 border-t border-slate-200 dark:border-slate-800'
+              : ''
+          }`}
         >
           <div className="flex items-center justify-between">
             <h2 className="font-display text-base font-semibold text-emerald-700 dark:text-emerald-400">

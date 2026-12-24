@@ -34,6 +34,7 @@ import type {
 import type {
   AppSettings,
   AppTab,
+  BookingScanContext,
   MatchCandidate,
   Profile,
   ProfileBackupJson,
@@ -52,6 +53,7 @@ import {
   saveStoredRebrickableApiKey,
 } from './utils/keyCrypto';
 import {
+  applySetPartAdjustments,
   calculateGlobalStats,
   reorderSetPriorities,
 } from './utils/sortingLogic';
@@ -743,7 +745,7 @@ export default function App() {
   );
 
   const handleAcceptMatch = useCallback(
-    async (candidate: MatchCandidate) => {
+    async (candidate: MatchCandidate, scanContext?: BookingScanContext) => {
       await handleAdjustPartQty(candidate.setId, candidate.part.key, 1);
 
       if (settings.soundEnabled) {
@@ -766,6 +768,10 @@ export default function App() {
         part_name: candidate.part.name,
         color_name: candidate.part.color_name,
         color_rgb: candidate.part.color_rgb,
+        element_id: candidate.part.element_id,
+        part_img_url:
+          candidate.part.part_img_url || candidate.brickognize_img_url,
+        scanContext,
         timestamp: Date.now(),
       };
       setUndoStack((prev) => [undoEntry, ...prev].slice(0, 25));
@@ -773,15 +779,85 @@ export default function App() {
     [handleAdjustPartQty, settings.soundEnabled]
   );
 
+  const handleUndoBooking = useCallback(
+    async (undoId: string) => {
+      const target = undoStack.find((u) => u.id === undoId);
+      if (!target) return;
+      await handleAdjustPartQty(target.setId, target.partKey, -1);
+      setUndoStack((prev) => prev.filter((u) => u.id !== undoId));
+      if (settings.soundEnabled) {
+        playUndoTone();
+      }
+    },
+    [handleAdjustPartQty, settings.soundEnabled, undoStack]
+  );
+
   const handleUndoLast = useCallback(async () => {
-    const [latest, ...rest] = undoStack;
+    const latest = undoStack[0];
     if (!latest) return;
-    await handleAdjustPartQty(latest.setId, latest.partKey, -1);
-    setUndoStack(rest);
-    if (settings.soundEnabled) {
-      playUndoTone();
-    }
-  }, [handleAdjustPartQty, settings.soundEnabled, undoStack]);
+    await handleUndoBooking(latest.id);
+  }, [handleUndoBooking, undoStack]);
+
+  const handleReassignBooking = useCallback(
+    async (
+      undoId: string,
+      newCandidate: MatchCandidate,
+      updatedScanContext?: BookingScanContext
+    ) => {
+      const oldEntry = undoStack.find((u) => u.id === undoId);
+      if (!oldEntry) return;
+
+      const { updatedSets, touchedSets } = applySetPartAdjustments(sets, [
+        { setId: oldEntry.setId, partKey: oldEntry.partKey, delta: -1 },
+        {
+          setId: newCandidate.setId,
+          partKey: newCandidate.part.key,
+          delta: 1,
+        },
+      ]);
+
+      setSets(updatedSets);
+      if (touchedSets.length > 0) {
+        await saveUserSetsBulk(touchedSets);
+        markSyncDirty();
+      }
+
+      if (settings.soundEnabled) {
+        playAcceptChime();
+      }
+
+      setFlashedSetId(newCandidate.setId);
+      window.setTimeout(() => {
+        setFlashedSetId((cur) => (cur === newCandidate.setId ? null : cur));
+      }, 750);
+
+      setUndoStack((prev) =>
+        prev.map((entry) =>
+          entry.id === undoId
+            ? {
+                ...entry,
+                setId: newCandidate.setId,
+                set_num: newCandidate.set_num,
+                set_name: newCandidate.set_name,
+                set_priority: newCandidate.set_priority,
+                partKey: newCandidate.part.key,
+                part_num: newCandidate.part.part_num,
+                part_name: newCandidate.part.name,
+                color_name: newCandidate.part.color_name,
+                color_rgb: newCandidate.part.color_rgb,
+                element_id: newCandidate.part.element_id,
+                part_img_url:
+                  newCandidate.part.part_img_url ||
+                  newCandidate.brickognize_img_url ||
+                  entry.part_img_url,
+                scanContext: updatedScanContext ?? entry.scanContext,
+              }
+            : entry
+        )
+      );
+    },
+    [markSyncDirty, sets, settings.soundEnabled, undoStack]
+  );
 
   const handleClearTemplateCache = useCallback(async () => {
     await clearCachedTemplates();
@@ -837,6 +913,8 @@ export default function App() {
             onUpdateSettings={handleUpdateSettings}
             onAcceptMatch={handleAcceptMatch}
             onUndoLast={handleUndoLast}
+            onUndoBooking={handleUndoBooking}
+            onReassignBooking={handleReassignBooking}
             onOpenSetDetail={handleOpenSetDetail}
           />
         ) : null}

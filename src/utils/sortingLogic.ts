@@ -273,6 +273,61 @@ export function matchBrickognizeItems(
   };
 }
 
+export interface SetPartAdjustment {
+  setId: string;
+  partKey: string;
+  delta: number;
+}
+
+/**
+ * Applies one or more part quantity adjustments across sets in a single atomic pass,
+ * accumulating net deltas per (setId, partKey) and clamping found_qty to [0, needed_qty].
+ */
+export function applySetPartAdjustments(
+  sets: UserSet[],
+  adjustments: SetPartAdjustment[]
+): { updatedSets: UserSet[]; touchedSets: UserSet[] } {
+  if (adjustments.length === 0) {
+    return { updatedSets: sets, touchedSets: [] };
+  }
+
+  const deltaBySetAndPart = new Map<string, Map<string, number>>();
+  for (const adj of adjustments) {
+    if (!adj.delta) continue;
+    let partMap = deltaBySetAndPart.get(adj.setId);
+    if (!partMap) {
+      partMap = new Map<string, number>();
+      deltaBySetAndPart.set(adj.setId, partMap);
+    }
+    partMap.set(adj.partKey, (partMap.get(adj.partKey) || 0) + adj.delta);
+  }
+
+  const touchedSets: UserSet[] = [];
+  const updatedSets = sets.map((set) => {
+    const partMap = deltaBySetAndPart.get(set.id);
+    if (!partMap || partMap.size === 0) return set;
+
+    let setChanged = false;
+    const nextParts = set.parts.map((part) => {
+      const delta = partMap.get(part.key);
+      if (!delta) return part;
+      const nextQty = Math.max(0, Math.min(part.needed_qty, part.found_qty + delta));
+      if (nextQty !== part.found_qty) {
+        setChanged = true;
+        return { ...part, found_qty: nextQty };
+      }
+      return part;
+    });
+
+    if (!setChanged) return set;
+    const updatedSet: UserSet = { ...set, parts: nextParts };
+    touchedSets.push(updatedSet);
+    return updatedSet;
+  });
+
+  return { updatedSets, touchedSets };
+}
+
 export function reorderSetPriorities(
   sets: UserSet[],
   setId: string,

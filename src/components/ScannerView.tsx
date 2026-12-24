@@ -5,15 +5,18 @@ import {
   Check,
   Crosshair,
   ImagePlus,
+  RefreshCw,
   RotateCcw,
   Scan,
   Sparkles,
   Undo2,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import type {
   AppSettings,
+  BookingScanContext,
   BrickognizeItem,
   MatchCandidate,
   ScannerStatus,
@@ -22,6 +25,7 @@ import type {
   UserSet,
 } from '../types/bricks';
 import {
+  applySetPartAdjustments,
   calculateSetStats,
   computeFrameDifference,
   evaluateScannerTrigger,
@@ -35,6 +39,20 @@ import {
   rgbToHex,
   type RgbColor,
 } from '../utils/colorDetection';
+import {
+  getNextCandidateIndex,
+  resolveScannerShortcut,
+} from '../utils/scannerShortcuts';
+import {
+  AUTO_SCAN_COOLDOWN_MS,
+  createInitialAutoScanGuardState,
+  createInitialDriftState,
+  evaluateBackgroundDrift,
+  getAutoScanCooldownRemainingMs,
+  recordAutoScanOutcome,
+  type AutoScanGuardState,
+  type DriftTrackerState,
+} from '../utils/backgroundDrift';
 import { recognizeBrickImage } from '../services/brickognizeApi';
 import { speakText } from '../utils/audioSpeech';
 import { PartImage } from './PartImage';
@@ -45,9 +63,23 @@ interface ScannerViewProps {
   undoStack: UndoAction[];
   flashedSetId: string | null;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
-  onAcceptMatch: (candidate: MatchCandidate) => void;
+  onAcceptMatch: (candidate: MatchCandidate, scanContext?: BookingScanContext) => void;
   onUndoLast: () => void;
+  onUndoBooking: (undoId: string) => void;
+  onReassignBooking: (
+    undoId: string,
+    candidate: MatchCandidate,
+    updatedScanContext?: BookingScanContext
+  ) => void;
   onOpenSetDetail: (setId: string) => void;
+}
+
+interface BookingRerollState {
+  bookingId: string;
+  topItems: BrickognizeItem[];
+  activeDesignId: string;
+  candidates: MatchCandidate[];
+  selectedCandidateIndex: number;
 }
 
 const BASE_PREFIX = (import.meta.env.BASE_URL || './').replace(/\/?$/, '/');
@@ -67,6 +99,7 @@ const SAMPLE_TEST_BRICKS = [
 
 const DIFF_W = 160;
 const DIFF_H = 120;
+const SPOTLIGHT_DURATION_MS = 1200;
 
 async function extractColorFromImageUrl(
   imageUrl: string
@@ -120,6 +153,8 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   onUpdateSettings,
   onAcceptMatch,
   onUndoLast,
+  onUndoBooking,
+  onReassignBooking,
   onOpenSetDetail,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -144,11 +179,61 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   const [objectDiff, setObjectDiff] = useState(0);
 
   const [scanResult, setScanResult] = useState<ScanMatchResult | null>(null);
+  const [isHeroOverlayActive, setIsHeroOverlayActive] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
   const [testPreviewUrl, setTestPreviewUrl] = useState<string | null>(null);
 
+  const [selectedBookingId, setSelectedBookingId] = useState<string | null>(null);
+  const [rerollState, setRerollState] = useState<BookingRerollState | null>(null);
+  const [isRerollingAi, setIsRerollingAi] = useState(false);
+  const [rerollError, setRerollError] = useState<string | null>(null);
+  const [driftStatusHint, setDriftStatusHint] = useState<
+    'idle' | 'waiting_clear' | 'recalibrated' | 'slip_recalibrated'
+  >('idle');
+  const [autoScanCooldownSec, setAutoScanCooldownSec] = useState(0);
+
   const isLockedRef = useRef(false);
   const isAnalyzingRef = useRef(false);
+  const isCapturingRef = useRef(false);
+  const hasScanBannerRef = useRef(false);
+  const lastScanSourceRef = useRef<'auto' | 'manual'>('manual');
+  const driftStateRef = useRef<DriftTrackerState>(createInitialDriftState());
+  const autoScanGuardRef = useRef<AutoScanGuardState>(
+    createInitialAutoScanGuardState()
+  );
+  const driftNoticeTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    hasScanBannerRef.current = Boolean(scanResult || scanError);
+  }, [scanError, scanResult]);
+
+  useEffect(() => {
+    return () => {
+      if (driftNoticeTimerRef.current !== null) {
+        window.clearTimeout(driftNoticeTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (selectedBookingId && !undoStack.some((u) => u.id === selectedBookingId)) {
+      setSelectedBookingId(null);
+      setRerollState(null);
+      setRerollError(null);
+    }
+  }, [selectedBookingId, undoStack]);
+
+  useEffect(() => {
+    if (!scanResult) {
+      setIsHeroOverlayActive(false);
+      return;
+    }
+    setIsHeroOverlayActive(true);
+    const timer = window.setTimeout(() => {
+      setIsHeroOverlayActive(false);
+    }, SPOTLIGHT_DURATION_MS);
+    return () => window.clearTimeout(timer);
+  }, [scanResult?.timestamp]);
 
   const activeSets = [...sets]
     .filter((s) => s.active)
@@ -260,15 +345,86 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     [settings.speechEnabled]
   );
 
+  const applyCalibratedFrame = useCallback(
+    (
+      imgData: ImageData,
+      canvas: HTMLCanvasElement,
+      reason: 'manual' | 'auto_drift' | 'auto_slip'
+    ) => {
+      bgFrameRef.current = new Uint8ClampedArray(imgData.data);
+      if (reason === 'manual' || reason === 'auto_slip') {
+        prevFrameRef.current = new Uint8ClampedArray(imgData.data);
+        setMotionDiff(0);
+      }
+      driftStateRef.current = createInitialDriftState();
+      setHasBackground(true);
+      setBgPreviewUrl(canvas.toDataURL('image/jpeg', 0.7));
+      setObjectDiff(0);
+
+      if (driftNoticeTimerRef.current !== null) {
+        window.clearTimeout(driftNoticeTimerRef.current);
+        driftNoticeTimerRef.current = null;
+      }
+
+      if (reason === 'auto_drift' || reason === 'auto_slip') {
+        const nextHint =
+          reason === 'auto_slip' ? 'slip_recalibrated' : 'recalibrated';
+        setDriftStatusHint(nextHint);
+        const holdMs =
+          reason === 'auto_slip' ? AUTO_SCAN_COOLDOWN_MS + 1500 : 3500;
+        driftNoticeTimerRef.current = window.setTimeout(() => {
+          setDriftStatusHint((cur) => (cur === nextHint ? 'idle' : cur));
+          driftNoticeTimerRef.current = null;
+        }, holdMs);
+      } else {
+        setDriftStatusHint('idle');
+      }
+    },
+    []
+  );
+
+  const recalibrateFromCurrentVideo = useCallback(
+    (reason: 'manual' | 'auto_drift' | 'auto_slip') => {
+      const video = videoRef.current;
+      if (!video || video.readyState < 2) return;
+
+      let canvas = diffCanvasRef.current;
+      if (!canvas) {
+        canvas = document.createElement('canvas');
+        canvas.width = DIFF_W;
+        canvas.height = DIFF_H;
+        diffCanvasRef.current = canvas;
+      }
+
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return;
+      ctx.drawImage(video, 0, 0, DIFF_W, DIFF_H);
+      const imgData = ctx.getImageData(0, 0, DIFF_W, DIFF_H);
+      applyCalibratedFrame(imgData, canvas, reason);
+    },
+    [applyCalibratedFrame]
+  );
+
+  const triggerAutoSlipRecovery = useCallback(() => {
+    recalibrateFromCurrentVideo('auto_slip');
+    setScanResult(null);
+    setScanError(null);
+    isLockedRef.current = false;
+    setAutoScanCooldownSec(Math.ceil(AUTO_SCAN_COOLDOWN_MS / 1000));
+    setScannerStatus(cameraActive ? 'ready' : 'idle');
+  }, [cameraActive, recalibrateFromCurrentVideo]);
+
   const runRecognitionOnBlob = useCallback(
     async (
       blob: Blob,
       previewDataUrl: string,
-      precomputedColor?: RgbColor | null
+      precomputedColor?: RgbColor | null,
+      source: 'auto' | 'manual' = 'manual'
     ) => {
       if (isAnalyzingRef.current) return;
       isAnalyzingRef.current = true;
       isLockedRef.current = true;
+      lastScanSourceRef.current = source;
       setScannerStatus('analyzing');
       setScanError(null);
 
@@ -281,6 +437,18 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         ]);
 
         if (items.length === 0) {
+          const guardEval = recordAutoScanOutcome(autoScanGuardRef.current, {
+            source,
+            outcome: 'unaccepted',
+            nowMs: Date.now(),
+          });
+          autoScanGuardRef.current = guardEval.nextState;
+
+          if (guardEval.shouldRecalibrateAndPause) {
+            triggerAutoSlipRecovery();
+            return;
+          }
+
           setScanError(
             'Brickognize hat keinen Stein erkannt. Bitte Stein neu platzieren oder erneut scannen.'
           );
@@ -312,6 +480,18 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         setScannerStatus('confirm');
         announceMatch(matched.candidates);
       } catch (err) {
+        const guardEval = recordAutoScanOutcome(autoScanGuardRef.current, {
+          source,
+          outcome: 'unaccepted',
+          nowMs: Date.now(),
+        });
+        autoScanGuardRef.current = guardEval.nextState;
+
+        if (guardEval.shouldRecalibrateAndPause) {
+          triggerAutoSlipRecovery();
+          return;
+        }
+
         setScanError(
           err instanceof Error
             ? err.message
@@ -323,90 +503,111 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         isAnalyzingRef.current = false;
       }
     },
-    [announceMatch, cameraActive, sets, settings.includeSpares, settings.useCorsProxyFallback]
+    [
+      announceMatch,
+      cameraActive,
+      sets,
+      settings.includeSpares,
+      settings.useCorsProxyFallback,
+      triggerAutoSlipRecovery,
+    ]
   );
 
-  const captureFromVideoAndScan = useCallback(async () => {
-    const video = videoRef.current;
-    if (!video || video.readyState < 2) return;
+  const captureFromVideoAndScan = useCallback(
+    async (source: 'auto' | 'manual' = 'manual') => {
+      if (isCapturingRef.current || isAnalyzingRef.current) return;
+      if (
+        source === 'auto' &&
+        getAutoScanCooldownRemainingMs(autoScanGuardRef.current, Date.now()) > 0
+      ) {
+        return;
+      }
 
-    let canvas = captureCanvasRef.current;
-    if (!canvas) {
-      canvas = document.createElement('canvas');
-      captureCanvasRef.current = canvas;
-    }
-
-    const maxW = 1024;
-    const scale = video.videoWidth > maxW ? maxW / video.videoWidth : 1;
-    canvas.width = Math.max(320, Math.round(video.videoWidth * scale));
-    canvas.height = Math.max(240, Math.round(video.videoHeight * scale));
-
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-
-    // Extract brick color at calibrated background dimensions (DIFF_W x DIFF_H)
-    let detectedColor: RgbColor | null = null;
-    let diffCanvas = diffCanvasRef.current;
-    if (!diffCanvas) {
-      diffCanvas = document.createElement('canvas');
-      diffCanvas.width = DIFF_W;
-      diffCanvas.height = DIFF_H;
-      diffCanvasRef.current = diffCanvas;
-    }
-    const diffCtx = diffCanvas.getContext('2d', { willReadFrequently: true });
-    if (diffCtx) {
-      diffCtx.drawImage(video, 0, 0, DIFF_W, DIFF_H);
-      const frameBytes = diffCtx.getImageData(0, 0, DIFF_W, DIFF_H).data;
-      detectedColor = extractDominantBrickColor({
-        imageData: frameBytes,
-        width: DIFF_W,
-        height: DIFF_H,
-        bgData: bgFrameRef.current,
-      });
-    }
-
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
-    const blob = await new Promise<Blob | null>((resolve) =>
-      canvas!.toBlob(resolve, 'image/jpeg', 0.9)
-    );
-    if (!blob) return;
-
-    await runRecognitionOnBlob(blob, dataUrl, detectedColor);
-  }, [runRecognitionOnBlob]);
-
-  const handleCalibrateBackground = useCallback(() => {
-    const video = videoRef.current;
-    if (!video || video.readyState < 2) return;
-
-    let canvas = diffCanvasRef.current;
-    if (!canvas) {
-      canvas = document.createElement('canvas');
-      canvas.width = DIFF_W;
-      canvas.height = DIFF_H;
-      diffCanvasRef.current = canvas;
-    }
-
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) return;
-    ctx.drawImage(video, 0, 0, DIFF_W, DIFF_H);
-    const imgData = ctx.getImageData(0, 0, DIFF_W, DIFF_H);
-    bgFrameRef.current = new Uint8ClampedArray(imgData.data);
-    prevFrameRef.current = new Uint8ClampedArray(imgData.data);
-    setHasBackground(true);
-    setBgPreviewUrl(canvas.toDataURL('image/jpeg', 0.7));
-    setMotionDiff(0);
-    setObjectDiff(0);
-  }, []);
-
-  // 300ms Two-Stage Motion & Background Subtraction Loop
-  useEffect(() => {
-    if (!cameraActive) return;
-
-    const timer = window.setInterval(() => {
       const video = videoRef.current;
       if (!video || video.readyState < 2) return;
-      if (isAnalyzingRef.current) return;
+
+      isCapturingRef.current = true;
+      try {
+        let canvas = captureCanvasRef.current;
+        if (!canvas) {
+          canvas = document.createElement('canvas');
+          captureCanvasRef.current = canvas;
+        }
+
+        const maxW = 1024;
+        const scale = video.videoWidth > maxW ? maxW / video.videoWidth : 1;
+        canvas.width = Math.max(320, Math.round(video.videoWidth * scale));
+        canvas.height = Math.max(240, Math.round(video.videoHeight * scale));
+
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+        // Extract brick color at calibrated background dimensions (DIFF_W x DIFF_H)
+        let detectedColor: RgbColor | null = null;
+        let diffCanvas = diffCanvasRef.current;
+        if (!diffCanvas) {
+          diffCanvas = document.createElement('canvas');
+          diffCanvas.width = DIFF_W;
+          diffCanvas.height = DIFF_H;
+          diffCanvasRef.current = diffCanvas;
+        }
+        const diffCtx = diffCanvas.getContext('2d', {
+          willReadFrequently: true,
+        });
+        if (diffCtx) {
+          diffCtx.drawImage(video, 0, 0, DIFF_W, DIFF_H);
+          const frameBytes = diffCtx.getImageData(0, 0, DIFF_W, DIFF_H).data;
+          detectedColor = extractDominantBrickColor({
+            imageData: frameBytes,
+            width: DIFF_W,
+            height: DIFF_H,
+            bgData: bgFrameRef.current,
+          });
+        }
+
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+        const blob = await new Promise<Blob | null>((resolve) =>
+          canvas!.toBlob(resolve, 'image/jpeg', 0.9)
+        );
+        if (!blob) return;
+
+        await runRecognitionOnBlob(blob, dataUrl, detectedColor, source);
+      } finally {
+        isCapturingRef.current = false;
+      }
+    },
+    [runRecognitionOnBlob]
+  );
+
+  const handleCalibrateBackground = useCallback(() => {
+    autoScanGuardRef.current = createInitialAutoScanGuardState();
+    setAutoScanCooldownSec(0);
+    recalibrateFromCurrentVideo('manual');
+  }, [recalibrateFromCurrentVideo]);
+
+  // 300ms Two-Stage Motion, Drift Auto-Recalibration & Background Subtraction Loop
+  useEffect(() => {
+    if (!cameraActive) {
+      autoScanGuardRef.current = createInitialAutoScanGuardState();
+      setAutoScanCooldownSec(0);
+      return;
+    }
+
+    const timer = window.setInterval(() => {
+      const nowMs = Date.now();
+      const cooldownMs = getAutoScanCooldownRemainingMs(
+        autoScanGuardRef.current,
+        nowMs
+      );
+      const nextCooldownSec = cooldownMs > 0 ? Math.ceil(cooldownMs / 1000) : 0;
+      setAutoScanCooldownSec((cur) =>
+        cur === nextCooldownSec ? cur : nextCooldownSec
+      );
+
+      const video = videoRef.current;
+      if (!video || video.readyState < 2) return;
+      if (isAnalyzingRef.current || isCapturingRef.current) return;
 
       let canvas = diffCanvasRef.current;
       if (!canvas) {
@@ -420,7 +621,8 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       if (!ctx) return;
 
       ctx.drawImage(video, 0, 0, DIFF_W, DIFF_H);
-      const currentData = ctx.getImageData(0, 0, DIFF_W, DIFF_H).data;
+      const imgData = ctx.getImageData(0, 0, DIFF_W, DIFF_H);
+      const currentData = imgData.data;
 
       const mDiff = prevFrameRef.current
         ? computeFrameDifference(currentData, prevFrameRef.current)
@@ -432,6 +634,45 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       prevFrameRef.current = new Uint8ClampedArray(currentData);
       setMotionDiff(mDiff);
       setObjectDiff(oDiff);
+
+      // Wait out any camera-slip recalibration cooldown before auto-triggering or drift tracking
+      if (cooldownMs > 0) {
+        setScannerStatus(isLockedRef.current ? 'confirm' : 'ready');
+        return;
+      }
+
+      // Slow ambient/camera drift tracking & clear-table auto-recalibration
+      if (bgFrameRef.current) {
+        const driftEval = evaluateBackgroundDrift(driftStateRef.current, {
+          hasBackground: true,
+          isLocked: isLockedRef.current || hasScanBannerRef.current,
+          motionDiff: mDiff,
+          objectDiff: oDiff,
+          motionThreshold: settings.motionThreshold,
+          objectThreshold: settings.objectThreshold,
+          nowMs,
+        });
+
+        if (driftEval.shouldRecalibrate) {
+          applyCalibratedFrame(imgData, canvas, 'auto_drift');
+          if (isLockedRef.current) {
+            setScannerStatus('confirm');
+          } else {
+            setScannerStatus('ready');
+          }
+          return;
+        }
+
+        driftStateRef.current = driftEval.nextState;
+        const nextHint =
+          driftEval.status === 'waiting_clear' ? 'waiting_clear' : 'idle';
+        setDriftStatusHint((cur) => {
+          if (nextHint === 'waiting_clear') return 'waiting_clear';
+          return cur === 'recalibrated' || cur === 'slip_recalibrated'
+            ? cur
+            : 'idle';
+        });
+      }
 
       if (isLockedRef.current) {
         setScannerStatus('confirm');
@@ -455,7 +696,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       if (evaluation.state === 'motion') {
         setScannerStatus('motion');
       } else if (evaluation.shouldTrigger) {
-        captureFromVideoAndScan();
+        captureFromVideoAndScan('auto');
       } else {
         setScannerStatus('ready');
       }
@@ -463,6 +704,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
     return () => window.clearInterval(timer);
   }, [
+    applyCalibratedFrame,
     autoScanEnabled,
     cameraActive,
     captureFromVideoAndScan,
@@ -471,59 +713,124 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   ]);
 
   const handleRetryScan = useCallback(() => {
+    const hadResult = Boolean(scanResult);
     setScanResult(null);
     setScanError(null);
+    if (!cameraActive) {
+      setTestPreviewUrl(null);
+    }
     isLockedRef.current = false;
     setScannerStatus(cameraActive ? 'ready' : 'idle');
-  }, [cameraActive]);
+
+    // If user repeatedly retries false detections triggered by Auto-Scan, also protect against camera slip
+    if (hadResult && lastScanSourceRef.current === 'auto') {
+      const guardEval = recordAutoScanOutcome(autoScanGuardRef.current, {
+        source: 'auto',
+        outcome: 'unaccepted',
+        nowMs: Date.now(),
+      });
+      autoScanGuardRef.current = guardEval.nextState;
+      if (guardEval.shouldRecalibrateAndPause) {
+        triggerAutoSlipRecovery();
+      }
+    }
+  }, [cameraActive, scanResult, triggerAutoSlipRecovery]);
 
   const handleAcceptCurrent = useCallback(() => {
     if (!scanResult || scanResult.candidates.length === 0) return;
     const candidate =
       scanResult.candidates[scanResult.selectedCandidateIndex] ||
       scanResult.candidates[0];
-    onAcceptMatch(candidate);
+    onAcceptMatch(candidate, {
+      topItems: scanResult.topItems,
+      activeDesignId: scanResult.activeDesignId,
+      capturedDataUrl: scanResult.capturedDataUrl,
+      detectedColorHex: scanResult.detectedColorHex,
+    });
+    autoScanGuardRef.current = recordAutoScanOutcome(autoScanGuardRef.current, {
+      source: lastScanSourceRef.current,
+      outcome: 'accepted',
+      nowMs: Date.now(),
+    }).nextState;
     setScanResult(null);
     setScanError(null);
     isLockedRef.current = false;
     setScannerStatus(cameraActive ? 'ready' : 'idle');
   }, [cameraActive, onAcceptMatch, scanResult]);
 
-  // Keyboard shortcuts: Enter/Space = Accept, Escape/R = Retry, Ctrl+Z = Undo
+  // Keyboard shortcuts: Enter/Space = Accept, Space in standard ready mode = Manual Scan,
+  // Space on scan error = Retry, Arrow keys = cycle color candidates, Escape/R/Alt = Retry, Ctrl+Z = Undo
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (document.querySelector('[role="dialog"]')) return;
+
       const tag = (document.activeElement?.tagName || '').toUpperCase();
       const isFormInput =
         tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
-        if (undoStack.length > 0 && !isFormInput) {
-          e.preventDefault();
-          onUndoLast();
-        }
-        return;
-      }
+      const action = resolveScannerShortcut({
+        key: e.key,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        shiftKey: e.shiftKey,
+        altKey: e.altKey,
+        repeat: e.repeat,
+        isFormInput,
+        hasScanResult: Boolean(scanResult),
+        candidateCount: scanResult?.candidates.length ?? 0,
+        hasScanError: Boolean(scanError),
+        hasUndoHistory: undoStack.length > 0,
+        canManualScan:
+          cameraActive &&
+          scannerStatus !== 'analyzing' &&
+          !isAnalyzingRef.current,
+        isRerollOpen: Boolean(rerollState),
+      });
 
-      if (isFormInput || !scanResult) return;
+      if (action.type === 'none') return;
 
-      if (e.key === 'Enter' || e.key === ' ') {
-        if (scanResult.candidates.length > 0) {
-          e.preventDefault();
-          handleAcceptCurrent();
-        }
-      } else if (e.key === 'Escape' || e.key.toLowerCase() === 'r') {
-        e.preventDefault();
+      e.preventDefault();
+
+      if (action.type === 'undo') {
+        onUndoLast();
+      } else if (action.type === 'accept') {
+        handleAcceptCurrent();
+      } else if (action.type === 'retry') {
         handleRetryScan();
+      } else if (action.type === 'scan') {
+        captureFromVideoAndScan('manual');
+      } else if (action.type === 'cycle_candidate' && scanResult) {
+        const nextIndex = getNextCandidateIndex(
+          scanResult.selectedCandidateIndex,
+          scanResult.candidates.length,
+          action.delta
+        );
+        const nextCandidate = scanResult.candidates[nextIndex];
+        setScanResult({
+          ...scanResult,
+          selectedCandidateIndex: nextIndex,
+        });
+        if (settings.speechEnabled && nextCandidate) {
+          speakText(
+            `Haufen ${nextCandidate.set_priority}, ${nextCandidate.part.color_name}`
+          );
+        }
       }
     };
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    cameraActive,
+    captureFromVideoAndScan,
     handleAcceptCurrent,
     handleRetryScan,
     onUndoLast,
+    rerollState,
+    scanError,
     scanResult,
+    scannerStatus,
+    settings.speechEnabled,
     undoStack.length,
   ]);
 
@@ -575,6 +882,172 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     }
   };
 
+  const buildBookingMatchOptions = useCallback(
+    (
+      booking: UndoAction,
+      overrideTopItems?: BrickognizeItem[],
+      preferredDesignId?: string
+    ) => {
+      const { updatedSets: setsBeforeBooking } = applySetPartAdjustments(sets, [
+        { setId: booking.setId, partKey: booking.partKey, delta: -1 },
+      ]);
+      const baseTopItems: BrickognizeItem[] =
+        overrideTopItems && overrideTopItems.length > 0
+          ? overrideTopItems
+          : booking.scanContext?.topItems && booking.scanContext.topItems.length > 0
+            ? booking.scanContext.topItems
+            : [
+                {
+                  id: booking.part_num,
+                  name: booking.part_name,
+                  img_url: booking.part_img_url ?? null,
+                  score: 1,
+                },
+              ];
+      const detectedColor = parseHexRgb(booking.scanContext?.detectedColorHex);
+      return matchBrickognizeItems(
+        baseTopItems,
+        setsBeforeBooking,
+        settings.includeSpares,
+        preferredDesignId || booking.part_num,
+        detectedColor
+      );
+    },
+    [sets, settings.includeSpares]
+  );
+
+  const handleSelectBooking = (booking: UndoAction) => {
+    if (selectedBookingId === booking.id) {
+      setSelectedBookingId(null);
+      setRerollState(null);
+      setRerollError(null);
+      return;
+    }
+    setSelectedBookingId(booking.id);
+    setRerollState(null);
+    setRerollError(null);
+  };
+
+  const handleStartOrCycleReroll = (booking: UndoAction) => {
+    setRerollError(null);
+    if (rerollState && rerollState.bookingId === booking.id) {
+      if (rerollState.candidates.length > 1) {
+        setRerollState({
+          ...rerollState,
+          selectedCandidateIndex:
+            (rerollState.selectedCandidateIndex + 1) %
+            rerollState.candidates.length,
+        });
+      }
+      return;
+    }
+
+    const matched = buildBookingMatchOptions(booking);
+    const currentIdx = matched.candidates.findIndex(
+      (c) => c.setId === booking.setId && c.part.key === booking.partKey
+    );
+    const initialIdx =
+      matched.candidates.length > 1 && currentIdx !== -1
+        ? (currentIdx + 1) % matched.candidates.length
+        : 0;
+
+    setRerollState({
+      bookingId: booking.id,
+      topItems: matched.topItems,
+      activeDesignId: matched.activeDesignId,
+      candidates: matched.candidates,
+      selectedCandidateIndex: initialIdx,
+    });
+  };
+
+  const handleSwitchRerollDesignId = (
+    booking: UndoAction,
+    item: BrickognizeItem
+  ) => {
+    setRerollError(null);
+    const sourceItems =
+      rerollState && rerollState.bookingId === booking.id
+        ? rerollState.topItems
+        : booking.scanContext?.topItems;
+    const rematched = buildBookingMatchOptions(booking, sourceItems, item.id);
+    setRerollState({
+      bookingId: booking.id,
+      topItems: rematched.topItems,
+      activeDesignId: rematched.activeDesignId,
+      candidates: rematched.candidates,
+      selectedCandidateIndex: 0,
+    });
+  };
+
+  const handleRescanBookingPhoto = async (booking: UndoAction) => {
+    const dataUrl = booking.scanContext?.capturedDataUrl;
+    if (!dataUrl || isRerollingAi) return;
+    setIsRerollingAi(true);
+    setRerollError(null);
+    try {
+      const response = await fetch(dataUrl);
+      const blob = await response.blob();
+      const items = await recognizeBrickImage(
+        blob,
+        settings.useCorsProxyFallback
+      );
+      if (items.length === 0) {
+        setRerollError('Brickognize konnte das Foto nicht neu zuordnen.');
+        return;
+      }
+      const matched = buildBookingMatchOptions(booking, items, items[0].id);
+      const currentIdx = matched.candidates.findIndex(
+        (c) => c.setId === booking.setId && c.part.key === booking.partKey
+      );
+      const nextIdx =
+        matched.candidates.length > 1 && currentIdx !== -1
+          ? (currentIdx + 1) % matched.candidates.length
+          : 0;
+      setRerollState({
+        bookingId: booking.id,
+        topItems: matched.topItems,
+        activeDesignId: matched.activeDesignId,
+        candidates: matched.candidates,
+        selectedCandidateIndex: nextIdx,
+      });
+    } catch (err) {
+      setRerollError(
+        err instanceof Error ? err.message : 'Fehler beim erneuten KI-Scan.'
+      );
+    } finally {
+      setIsRerollingAi(false);
+    }
+  };
+
+  const handleConfirmReroll = async (booking: UndoAction) => {
+    if (!rerollState || rerollState.bookingId !== booking.id) return;
+    const chosen =
+      rerollState.candidates[rerollState.selectedCandidateIndex] ||
+      rerollState.candidates[0];
+    if (!chosen) return;
+    if (chosen.setId === booking.setId && chosen.part.key === booking.partKey) {
+      setRerollError('Bitte wähle eine andere Farbe oder einen anderen Haufen.');
+      return;
+    }
+
+    const updatedContext: BookingScanContext | undefined = booking.scanContext
+      ? {
+          ...booking.scanContext,
+          topItems: rerollState.topItems,
+          activeDesignId: rerollState.activeDesignId,
+        }
+      : {
+          topItems: rerollState.topItems,
+          activeDesignId: rerollState.activeDesignId,
+          capturedDataUrl: '',
+          detectedColorHex: null,
+        };
+
+    await onReassignBooking(booking.id, chosen, updatedContext);
+    setRerollState(null);
+    setRerollError(null);
+  };
+
   const frameClass =
     scannerStatus === 'ready'
       ? 'scanner-frame-ready'
@@ -589,7 +1062,9 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   const statusBadgeText =
     scannerStatus === 'ready'
       ? autoScanEnabled
-        ? 'Bereit · Auto-Scan aktiv'
+        ? autoScanCooldownSec > 0
+          ? `Kamera neu kalibriert · Pause (${autoScanCooldownSec}s)`
+          : 'Bereit · Auto-Scan aktiv'
         : 'Kamera bereit'
       : scannerStatus === 'motion'
         ? 'Bewegung erkannt — Hand wegziehen'
@@ -605,6 +1080,20 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     scanResult && scanResult.candidates.length > 0
       ? scanResult.candidates[scanResult.selectedCandidateIndex] ||
         scanResult.candidates[0]
+      : null;
+
+  const selectedBooking =
+    undoStack.find((u) => u.id === selectedBookingId) || null;
+  const activeRerollState =
+    selectedBooking &&
+    rerollState &&
+    rerollState.bookingId === selectedBooking.id
+      ? rerollState
+      : null;
+  const selectedRerollCandidate =
+    activeRerollState && activeRerollState.candidates.length > 0
+      ? activeRerollState.candidates[activeRerollState.selectedCandidateIndex] ||
+        activeRerollState.candidates[0]
       : null;
 
   return (
@@ -662,8 +1151,12 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
           {/* Video / Image Frame */}
           <div
-            className={`relative w-full rounded-xl overflow-hidden bg-slate-950 transition-shadow duration-200 ${
-              scanResult ? 'h-56 sm:h-72' : 'min-h-[220px] sm:aspect-video max-h-[380px]'
+            className={`relative w-full rounded-xl overflow-hidden bg-slate-950 transition-all duration-200 ${
+              scanResult && isHeroOverlayActive
+                ? 'min-h-[300px] sm:min-h-[360px]'
+                : scanResult
+                  ? 'h-56 sm:h-72'
+                  : 'min-h-[220px] sm:aspect-video max-h-[380px]'
             } ${frameClass}`}
           >
             <video
@@ -671,11 +1164,15 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               playsInline
               muted
               className={`w-full h-full object-cover ${
-                cameraActive ? 'block' : 'hidden'
+                cameraActive && !(scanResult && isHeroOverlayActive)
+                  ? 'block'
+                  : 'hidden'
               }`}
             />
 
-            {!cameraActive && (scanResult?.capturedDataUrl || testPreviewUrl) ? (
+            {!cameraActive &&
+            !(scanResult && isHeroOverlayActive) &&
+            (scanResult?.capturedDataUrl || testPreviewUrl) ? (
               <img
                 src={scanResult?.capturedDataUrl || testPreviewUrl || ''}
                 alt="Aktuelles Test- oder Scan-Bild"
@@ -683,7 +1180,10 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               />
             ) : null}
 
-            {!cameraActive && !scanResult?.capturedDataUrl && !testPreviewUrl ? (
+            {!cameraActive &&
+            !(scanResult && isHeroOverlayActive) &&
+            !scanResult?.capturedDataUrl &&
+            !testPreviewUrl ? (
               <div className="absolute inset-0 flex flex-col items-center justify-center p-5 text-center space-y-3">
                 <div className="w-12 h-12 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center text-cyan-400">
                   <Camera className="w-6 h-6" />
@@ -699,6 +1199,90 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               </div>
             ) : null}
 
+            {/* 1.2s Full-Camera-Screen Spotlight Overlay on Fresh Scan */}
+            {scanResult && isHeroOverlayActive ? (
+              <div
+                data-testid="scan-spotlight-overlay"
+                onClick={() => setIsHeroOverlayActive(false)}
+                className="relative w-full min-h-[300px] sm:min-h-[360px] bg-gradient-to-br from-slate-950 via-[#0E182B] to-slate-950 p-4 sm:p-7 flex flex-col justify-between gap-4 cursor-pointer select-none"
+              >
+                {selectedCandidate ? (
+                  <>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-cyan-300">
+                      <span>
+                        TREFFER · Design-ID {selectedCandidate.part.part_num}
+                      </span>
+                      <span className="text-slate-300">
+                        noch {selectedCandidate.remaining_qty} benötigt
+                      </span>
+                    </div>
+
+                    <div className="my-auto py-1 flex flex-col sm:flex-row items-center gap-4 sm:gap-7">
+                      <div className="shrink-0">
+                        <PartImage
+                          src={
+                            selectedCandidate.part.part_img_url ||
+                            selectedCandidate.brickognize_img_url
+                          }
+                          alt={selectedCandidate.part.name}
+                          colorRgb={selectedCandidate.part.color_rgb}
+                          size="lg"
+                        />
+                      </div>
+
+                      <div className="flex-1 min-w-0 w-full text-center sm:text-left space-y-2">
+                        <div className="font-display text-3xl sm:text-5xl font-extrabold tracking-tight text-white leading-none">
+                          Haufen #{selectedCandidate.set_priority}
+                        </div>
+                        <div className="font-display text-base sm:text-2xl font-bold text-cyan-200 break-words leading-snug">
+                          {selectedCandidate.set_name} [{selectedCandidate.set_num}]
+                        </div>
+                        <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 pt-0.5">
+                          <span
+                            className="w-5 h-5 sm:w-7 sm:h-7 rounded-full border-2 border-white/50 shrink-0"
+                            style={{
+                              backgroundColor: `#${selectedCandidate.part.color_rgb}`,
+                            }}
+                          />
+                          <span className="text-lg sm:text-3xl font-bold text-white">
+                            {selectedCandidate.part.color_name}
+                          </span>
+                          <span className="text-sm sm:text-lg text-slate-300 font-medium">
+                            · {selectedCandidate.part.name}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] sm:text-xs text-slate-400">
+                      <span>
+                        Element-ID {selectedCandidate.part.element_id || '—'}
+                      </span>
+                      <span>
+                        Enter / Leertaste = Annehmen · ←/→ = Farbe · Klick = Details unten
+                      </span>
+                    </div>
+                  </>
+                ) : (
+                  <div className="m-auto text-center space-y-3 max-w-lg py-6">
+                    <div className="font-display text-3xl sm:text-5xl font-extrabold text-amber-300">
+                      Überschuss-Haufen
+                    </div>
+                    <p className="text-base sm:text-xl text-amber-100">
+                      Design-ID{' '}
+                      <span className="font-mono font-bold">
+                        {scanResult.activeDesignId}
+                      </span>{' '}
+                      wird in keinem aktiven Set mehr benötigt.
+                    </p>
+                    <p className="text-xs text-slate-400">
+                      Esc / R / Alt = Wiederholen
+                    </p>
+                  </div>
+                )}
+              </div>
+            ) : null}
+
             {/* Analyzing Scrim */}
             {scannerStatus === 'analyzing' ? (
               <div className="absolute inset-0 bg-slate-950/65 backdrop-blur-xs flex flex-col items-center justify-center gap-2 text-white">
@@ -710,14 +1294,29 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
             ) : null}
 
             {/* Calibrated Thumbnail Badge */}
-            {hasBackground && bgPreviewUrl ? (
-              <div className="absolute bottom-3 left-3 flex items-center gap-2 rounded-lg bg-black/75 border border-white/15 px-2.5 py-1.5 text-[11px] text-white">
+            {hasBackground &&
+            bgPreviewUrl &&
+            !(scanResult && isHeroOverlayActive) ? (
+              <div
+                data-testid="calibrated-table-badge"
+                className="absolute bottom-3 left-3 flex items-center gap-2 rounded-lg bg-black/75 border border-white/15 px-2.5 py-1.5 text-[11px] text-white"
+              >
                 <img
                   src={bgPreviewUrl}
                   alt="Kalibrierter Tisch"
                   className="w-8 h-6 rounded object-cover border border-white/20"
                 />
-                <span>Tisch kalibriert</span>
+                <span>
+                  {autoScanCooldownSec > 0 || driftStatusHint === 'slip_recalibrated'
+                    ? autoScanCooldownSec > 0
+                      ? `Tisch neu kalibriert · Pause (${autoScanCooldownSec}s)`
+                      : 'Tisch nach Verrutschen neu kalibriert'
+                    : driftStatusHint === 'recalibrated'
+                      ? 'Tisch auto-nachkalibriert'
+                      : driftStatusHint === 'waiting_clear'
+                        ? 'Drift erkannt · Warte auf freien Tisch'
+                        : 'Tisch kalibriert'}
+                </span>
               </div>
             ) : null}
           </div>
@@ -734,7 +1333,8 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           {scanError ? (
             <div
               role="alert"
-              className="rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 px-3.5 py-2.5 text-xs sm:text-sm text-rose-700 dark:text-rose-300 flex items-center justify-between gap-3"
+              data-testid="scan-error-banner"
+              className="rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 px-3.5 py-2.5 text-xs sm:text-sm text-rose-700 dark:text-rose-300 flex flex-wrap items-center justify-between gap-3"
             >
               <span>{scanError}</span>
               <button
@@ -742,13 +1342,13 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                 onClick={handleRetryScan}
                 className="px-3 py-1.5 rounded-md bg-rose-600 text-white text-xs font-medium shrink-0"
               >
-                Zurücksetzen
+                Erneut versuchen (Leertaste / Esc / R / Alt)
               </button>
             </div>
           ) : null}
 
-          {/* Scan Result & Target Pile Panel (Promoted immediately under viewport when active) */}
-          {scanResult ? (
+          {/* Scan Result & Target Pile Panel (Shown below viewport once 1.2s spotlight finishes) */}
+          {scanResult && !isHeroOverlayActive ? (
             <div className="rgb-border-shell" data-testid="scan-result-panel">
               <div className="rounded-[14.5px] bg-slate-50 dark:bg-[#0D121D] p-4 sm:p-5 space-y-4">
                 {/* Top-3 Brickognize Mold Selector */}
@@ -854,19 +1454,23 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                       <span className="font-medium">
                         Passende offene Farb- &amp; Set-Kandidaten ({scanResult.candidates.length})
                       </span>
-                      {scanResult.detectedColorHex ? (
-                        <span
-                          data-testid="detected-color-hint"
-                          className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300"
-                        >
+                      <span
+                        data-testid="detected-color-hint"
+                        className="inline-flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300"
+                      >
+                        {scanResult.detectedColorHex ? (
                           <span
                             className="w-3 h-3 rounded-full border border-black/25 dark:border-white/30"
                             style={{ backgroundColor: `#${scanResult.detectedColorHex}` }}
                             aria-hidden="true"
                           />
-                          <span>Farbvorschlag vorausgewählt (bei Bedarf umstellen)</span>
+                        ) : null}
+                        <span>
+                          {scanResult.detectedColorHex
+                            ? 'Farbvorschlag vorausgewählt · Pfeiltasten (←/→) für nächste Farbe'
+                            : 'Pfeiltasten (←/→) zum Wechseln'}
                         </span>
-                      ) : null}
+                      </span>
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
                       {scanResult.candidates.map((cand, idx) => {
@@ -902,11 +1506,15 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                                 <span className="text-xs font-semibold text-slate-900 dark:text-white truncate">
                                   {cand.part.color_name}
                                 </span>
-                                {isGuessedTop ? (
-                                  <span className="text-[10px] font-semibold text-cyan-600 dark:text-cyan-400 shrink-0">
-                                    Vorschlag
-                                  </span>
-                                ) : null}
+                                <span
+                                  className={`text-[10px] font-semibold shrink-0 ${
+                                    isGuessedTop
+                                      ? 'text-cyan-600 dark:text-cyan-400'
+                                      : 'text-slate-400 dark:text-slate-500 font-mono'
+                                  }`}
+                                >
+                                  {isGuessedTop ? '#1 · Vorschlag' : `#${idx + 1}`}
+                                </span>
                               </div>
                               <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
                                 Haufen #{cand.set_priority} · {cand.remaining_qty} offen
@@ -938,7 +1546,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                     className="min-h-[46px] px-5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 font-medium text-sm inline-flex items-center justify-center gap-2"
                   >
                     <RotateCcw className="w-4 h-4" />
-                    <span>Wiederholen (Esc / R)</span>
+                    <span>Wiederholen (Esc / R / Alt)</span>
                   </button>
                 </div>
               </div>
@@ -979,25 +1587,33 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
             <button
               type="button"
+              data-testid="auto-scan-toggle-btn"
               onClick={() => setAutoScanEnabled((prev) => !prev)}
               disabled={!cameraActive || !hasBackground}
               className={`min-h-[42px] px-3.5 rounded-lg border text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-40 transition-colors ${
-                autoScanEnabled
-                  ? 'border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                  : 'border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100'
+                autoScanEnabled && autoScanCooldownSec > 0
+                  ? 'border-amber-500 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                  : autoScanEnabled
+                    ? 'border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                    : 'border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100'
               }`}
             >
-              <span>Auto-Scan: {autoScanEnabled ? 'Ein' : 'Aus'}</span>
+              <span>
+                {autoScanEnabled && autoScanCooldownSec > 0
+                  ? `Auto-Scan: Pause (${autoScanCooldownSec}s)`
+                  : `Auto-Scan: ${autoScanEnabled ? 'Ein' : 'Aus'}`}
+              </span>
             </button>
 
             <button
               type="button"
-              onClick={captureFromVideoAndScan}
+              data-testid="manual-scan-btn"
+              onClick={() => captureFromVideoAndScan('manual')}
               disabled={!cameraActive || scannerStatus === 'analyzing'}
               className="min-h-[42px] px-4 rounded-lg bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-40 text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
             >
               <Scan className="w-4 h-4" />
-              <span>Jetzt scannen</span>
+              <span>Jetzt scannen (Leertaste)</span>
             </button>
 
             <input
@@ -1131,6 +1747,20 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                 }
                 className="w-full accent-cyan-500"
               />
+              <p
+                data-testid="auto-drift-hint"
+                className="text-[11px] text-slate-500 dark:text-slate-400"
+              >
+                {autoScanCooldownSec > 0 || driftStatusHint === 'slip_recalibrated'
+                  ? autoScanCooldownSec > 0
+                    ? `Mehrfache schnelle Fehlscans erkannt (z. B. Kamera verrutscht) — Tisch neu kalibriert, ${autoScanCooldownSec}s Pause bis zum nächsten Auto-Scan.`
+                    : 'Kamera verrutscht erkannt — Tisch wurde automatisch neu kalibriert.'
+                  : driftStatusHint === 'recalibrated'
+                    ? 'Tisch wegen langsamer Bildveränderung automatisch neu kalibriert.'
+                    : driftStatusHint === 'waiting_clear'
+                      ? 'Langsame Bildveränderung erkannt — kalibriert automatisch neu, sobald der Tisch frei ist.'
+                      : 'Auto-Nachkalibrierung: Kalibriert den Tisch bei langsamem Licht-/Kamera-Drift sowie nach wiederholten Fehlscans automatisch neu.'}
+              </p>
             </div>
           </div>
         </div>
@@ -1203,7 +1833,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           )}
         </div>
 
-        {/* Recent Bookings + Undo */}
+        {/* Recent Bookings + Clickable Booking Detail Info Panel Below */}
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111622] p-4 sm:p-5 space-y-3">
           <div className="flex items-center justify-between">
             <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
@@ -1216,7 +1846,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                 className="text-xs font-medium text-amber-600 dark:text-amber-400 hover:underline inline-flex items-center gap-1"
               >
                 <Undo2 className="w-3.5 h-3.5" />
-                <span>Rückgängig</span>
+                <span>Letzte rückgängig</span>
               </button>
             ) : null}
           </div>
@@ -1226,28 +1856,289 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               Noch keine Steine in dieser Sitzung eingebucht.
             </p>
           ) : (
-            <ul className="space-y-2">
-              {undoStack.slice(0, 5).map((entry) => (
-                <li
-                  key={entry.id}
-                  className="flex items-center gap-2.5 text-xs border-b border-slate-100 dark:border-slate-800/70 pb-2 last:border-b-0 last:pb-0"
+            <div className="space-y-1.5">
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Buchung anklicken für Teil-Details, Reroll oder gezieltes Rückgängig.
+              </p>
+              <ul className="space-y-1.5">
+                {undoStack.slice(0, 8).map((entry) => {
+                  const isSelected = selectedBooking?.id === entry.id;
+                  return (
+                    <li key={entry.id}>
+                      <button
+                        type="button"
+                        data-testid={`booking-item-${entry.id}`}
+                        onClick={() => handleSelectBooking(entry)}
+                        aria-pressed={isSelected}
+                        className={`w-full text-left flex items-center gap-2.5 text-xs rounded-xl border px-2.5 py-2 transition-colors ${
+                          isSelected
+                            ? 'border-cyan-500 bg-cyan-500/10'
+                            : 'border-slate-100 dark:border-slate-800/80 hover:border-slate-300 dark:hover:border-slate-700 bg-slate-50/60 dark:bg-slate-900/40'
+                        }`}
+                      >
+                        <span
+                          className="w-3 h-3 rounded-full border border-black/20 dark:border-white/25 shrink-0"
+                          style={{ backgroundColor: `#${entry.color_rgb}` }}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="font-medium text-slate-800 dark:text-slate-200 truncate">
+                            {entry.part_name} ({entry.color_name})
+                          </div>
+                          <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                            +1 → Haufen #{entry.set_priority} [{entry.set_num}]
+                          </div>
+                        </div>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          )}
+
+          {/* Selected Booking Info Field (Shown directly below Letzte Buchungen) */}
+          {selectedBooking ? (
+            <div
+              data-testid="booking-detail-panel"
+              className="mt-3 pt-3 border-t border-slate-200 dark:border-slate-800 space-y-3"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-display font-bold uppercase tracking-wider text-cyan-600 dark:text-cyan-400">
+                  Ausgewählte Buchung · Infofeld
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedBookingId(null);
+                    setRerollState(null);
+                    setRerollError(null);
+                  }}
+                  aria-label="Buchungs-Infofeld schließen"
+                  className="p-1 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
                 >
-                  <span
-                    className="w-3 h-3 rounded-full border border-black/20 dark:border-white/25 shrink-0"
-                    style={{ backgroundColor: `#${entry.color_rgb}` }}
-                  />
-                  <div className="min-w-0 flex-1">
-                    <div className="font-medium text-slate-800 dark:text-slate-200 truncate">
-                      {entry.part_name} ({entry.color_name})
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="rounded-xl border border-cyan-500/30 bg-gradient-to-br from-cyan-500/10 via-blue-500/5 to-transparent p-3 space-y-3">
+                <div className="flex items-start gap-3">
+                  <div className="shrink-0">
+                    <PartImage
+                      src={selectedBooking.part_img_url}
+                      alt={selectedBooking.part_name}
+                      colorRgb={selectedBooking.color_rgb}
+                      size="md"
+                    />
+                  </div>
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div
+                      data-testid="booking-detail-pile"
+                      className="font-display text-sm sm:text-base font-extrabold text-slate-900 dark:text-white leading-snug break-words"
+                    >
+                      Haufen #{selectedBooking.set_priority}:{' '}
+                      {selectedBooking.set_name} [{selectedBooking.set_num}]
                     </div>
-                    <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                      +1 → Haufen #{entry.set_priority} [{entry.set_num}]
+                    <div className="text-xs font-medium text-slate-700 dark:text-slate-200">
+                      {selectedBooking.part_name}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-600 dark:text-slate-300">
+                      <span className="inline-flex items-center gap-1 font-semibold">
+                        <span
+                          className="w-3 h-3 rounded-full border border-black/25 dark:border-white/30"
+                          style={{
+                            backgroundColor: `#${selectedBooking.color_rgb}`,
+                          }}
+                        />
+                        <span>{selectedBooking.color_name}</span>
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono">
+                        Design {selectedBooking.part_num}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono">
+                        Elem {selectedBooking.element_id || '—'}
+                      </span>
                     </div>
                   </div>
-                </li>
-              ))}
-            </ul>
-          )}
+                </div>
+
+                {selectedBooking.scanContext?.capturedDataUrl ? (
+                  <div className="flex items-center gap-2.5 pt-2 border-t border-slate-200/70 dark:border-slate-700/60">
+                    <img
+                      src={selectedBooking.scanContext.capturedDataUrl}
+                      alt="Scan-Foto dieser Buchung"
+                      className="w-12 h-9 rounded-md object-cover border border-slate-300 dark:border-slate-700 shrink-0"
+                    />
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Gespeichertes Scan-Foto
+                    </span>
+                  </div>
+                ) : null}
+              </div>
+
+              {/* Action buttons for this specific booking */}
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  data-testid="booking-reroll-btn"
+                  onClick={() => handleStartOrCycleReroll(selectedBooking)}
+                  className="flex-1 min-h-[38px] px-3 rounded-lg border border-cyan-500/50 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-700 dark:text-cyan-300 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Rerollen</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="booking-undo-btn"
+                  onClick={() => {
+                    onUndoBooking(selectedBooking.id);
+                    setSelectedBookingId(null);
+                    setRerollState(null);
+                    setRerollError(null);
+                  }}
+                  className="flex-1 min-h-[38px] px-3 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-900/50 text-amber-800 dark:text-amber-200 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                >
+                  <Undo2 className="w-3.5 h-3.5" />
+                  <span>Dieses Teil rückgängig</span>
+                </button>
+              </div>
+
+              {/* Inline Reroll / Reassignment Panel */}
+              {activeRerollState ? (
+                <div
+                  data-testid="booking-reroll-panel"
+                  className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 p-3 space-y-2.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                      Neuen Treffer wählen / umbuchen
+                    </span>
+                    {selectedBooking.scanContext?.capturedDataUrl ? (
+                      <button
+                        type="button"
+                        onClick={() => handleRescanBookingPhoto(selectedBooking)}
+                        disabled={isRerollingAi}
+                        className="text-[11px] font-medium text-cyan-600 dark:text-cyan-400 hover:underline inline-flex items-center gap-1 disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`w-3 h-3 ${isRerollingAi ? 'animate-spin' : ''}`}
+                        />
+                        <span>KI neu scannen</span>
+                      </button>
+                    ) : null}
+                  </div>
+
+                  {activeRerollState.topItems.length > 1 ? (
+                    <div className="flex flex-wrap gap-1.5">
+                      {activeRerollState.topItems.map((item, idx) => {
+                        const isMoldActive =
+                          item.id === activeRerollState.activeDesignId;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() =>
+                              handleSwitchRerollDesignId(selectedBooking, item)
+                            }
+                            className={`px-2 py-1 rounded-md border text-[11px] font-mono transition-colors ${
+                              isMoldActive
+                                ? 'border-cyan-500 bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 font-bold'
+                                : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400'
+                            }`}
+                          >
+                            #{idx + 1} {item.id}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+
+                  {activeRerollState.candidates.length === 0 ? (
+                    <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                      Keine passenden offenen Teile für Design-ID{' '}
+                      <span className="font-mono font-semibold">
+                        {activeRerollState.activeDesignId}
+                      </span>{' '}
+                      gefunden.
+                    </p>
+                  ) : (
+                    <div className="space-y-1.5 max-h-48 overflow-y-auto">
+                      {activeRerollState.candidates.map((cand, idx) => {
+                        const isChosen =
+                          idx === activeRerollState.selectedCandidateIndex;
+                        const isCurrent =
+                          cand.setId === selectedBooking.setId &&
+                          cand.part.key === selectedBooking.partKey;
+                        return (
+                          <button
+                            key={`${cand.setId}__${cand.part.key}`}
+                            type="button"
+                            data-testid={`reroll-candidate-${cand.set_num}-${cand.part.color_name}`}
+                            onClick={() => {
+                              setRerollError(null);
+                              setRerollState({
+                                ...activeRerollState,
+                                selectedCandidateIndex: idx,
+                              });
+                            }}
+                            className={`w-full text-left rounded-lg border px-2.5 py-2 text-xs flex items-center gap-2 transition-colors ${
+                              isChosen
+                                ? 'border-cyan-500 bg-cyan-500/15'
+                                : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900'
+                            }`}
+                          >
+                            <span
+                              className="w-3.5 h-3.5 rounded-full border border-black/20 dark:border-white/25 shrink-0"
+                              style={{
+                                backgroundColor: `#${cand.part.color_rgb}`,
+                              }}
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="font-semibold text-slate-900 dark:text-white truncate">
+                                {cand.part.color_name}
+                                {isCurrent ? ' (Aktuell)' : ''}
+                              </div>
+                              <div className="font-mono text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                                Haufen #{cand.set_priority} [{cand.set_num}] ·{' '}
+                                {cand.remaining_qty} offen
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {rerollError ? (
+                    <p className="text-[11px] text-rose-600 dark:text-rose-400">
+                      {rerollError}
+                    </p>
+                  ) : null}
+
+                  {selectedRerollCandidate ? (
+                    <button
+                      type="button"
+                      data-testid="booking-reassign-confirm-btn"
+                      disabled={
+                        selectedRerollCandidate.setId === selectedBooking.setId &&
+                        selectedRerollCandidate.part.key ===
+                          selectedBooking.partKey
+                      }
+                      onClick={() => handleConfirmReroll(selectedBooking)}
+                      className="w-full min-h-[38px] px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5"
+                    >
+                      <Check className="w-4 h-4" />
+                      <span>
+                        Auf Haufen #{selectedRerollCandidate.set_priority} (
+                        {selectedRerollCandidate.part.color_name}) umbuchen
+                      </span>
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
         </div>
       </aside>
     </div>

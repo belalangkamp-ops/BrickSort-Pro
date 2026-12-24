@@ -89,6 +89,13 @@ export interface ScanMatchResult {
   timestamp: number;
 }
 
+export interface BookingScanContext {
+  topItems: BrickognizeItem[];
+  activeDesignId: string;
+  capturedDataUrl: string;
+  detectedColorHex?: string | null;
+}
+
 export interface UndoAction {
   id: string;
   setId: string;
@@ -100,6 +107,9 @@ export interface UndoAction {
   part_name: string;
   color_name: string;
   color_rgb: string;
+  element_id?: string | null;
+  part_img_url?: string | null;
+  scanContext?: BookingScanContext;
   timestamp: number;
 }
 

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  applySetPartAdjustments,
   calculateGlobalStats,
   calculateSetStats,
   computeFrameDifference,
@@ -369,4 +370,43 @@ test('validateProfileBackupJson validates and normalizes imported JSON', () => {
   assert.equal(valid.sets[0].parts[0].found_qty, 4);
 
   assert.throws(() => validateProfileBackupJson({ invalid: true }));
+});
+
+test('applySetPartAdjustments atomically handles same-set and cross-set reassignments with clamping', () => {
+  const set1 = makeSet({
+    id: 's1',
+    set_num: '7744-1',
+    parts: [
+      makePart({ key: '3001__1__0', part_num: '3001', color_id: 1, color_name: 'Blue', needed_qty: 2, found_qty: 2 }),
+      makePart({ key: '3001__15__0', part_num: '3001', color_id: 15, color_name: 'White', needed_qty: 3, found_qty: 0 }),
+    ],
+  });
+  const set2 = makeSet({
+    id: 's2',
+    set_num: '31120-1',
+    priority: 2,
+    parts: [
+      makePart({ key: '3001__4__0', part_num: '3001', color_id: 4, color_name: 'Red', needed_qty: 2, found_qty: 1 }),
+    ],
+  });
+
+  // Same-set reassignment: -1 Blue, +1 White inside s1
+  const sameSetRes = applySetPartAdjustments([set1, set2], [
+    { setId: 's1', partKey: '3001__1__0', delta: -1 },
+    { setId: 's1', partKey: '3001__15__0', delta: 1 },
+  ]);
+  assert.equal(sameSetRes.touchedSets.length, 1);
+  assert.equal(sameSetRes.touchedSets[0].id, 's1');
+  assert.equal(sameSetRes.updatedSets[0].parts[0].found_qty, 1);
+  assert.equal(sameSetRes.updatedSets[0].parts[1].found_qty, 1);
+  assert.equal(sameSetRes.updatedSets[1].parts[0].found_qty, 1);
+
+  // Cross-set reassignment: -1 from s1 White (down to 0, extra -1 clamped), +1 to s2 Red
+  const crossSetRes = applySetPartAdjustments(sameSetRes.updatedSets, [
+    { setId: 's1', partKey: '3001__15__0', delta: -5 },
+    { setId: 's2', partKey: '3001__4__0', delta: 1 },
+  ]);
+  assert.equal(crossSetRes.touchedSets.length, 2);
+  assert.equal(crossSetRes.updatedSets[0].parts[1].found_qty, 0);
+  assert.equal(crossSetRes.updatedSets[1].parts[0].found_qty, 2);
 });

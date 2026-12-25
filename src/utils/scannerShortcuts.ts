@@ -2,6 +2,7 @@ export type ScannerShortcutAction =
   | { type: 'none' }
   | { type: 'undo' }
   | { type: 'accept' }
+  | { type: 'dismiss_surplus' }
   | { type: 'retry' }
   | { type: 'scan' }
   | { type: 'cycle_candidate'; delta: 1 | -1 };
@@ -47,13 +48,29 @@ export function resolveScannerShortcut(params: {
     return hasUndoHistory ? { type: 'undo' } : { type: 'none' };
   }
 
-  const isPlainAltTap =
-    key === 'Alt' && !repeat && !ctrlKey && !metaKey && !shiftKey;
   const isRetryModifierFree =
     !ctrlKey && !metaKey && !altKey && (key === 'Escape' || lowerKey === 'r');
 
   if (hasScanResult) {
-    if ((key === 'Enter' || key === ' ') && !ctrlKey && !metaKey && !altKey) {
+    if (
+      key === ' ' &&
+      !repeat &&
+      !ctrlKey &&
+      !metaKey &&
+      !altKey
+    ) {
+      return candidateCount > 0
+        ? { type: 'accept' }
+        : { type: 'dismiss_surplus' };
+    }
+
+    if (
+      key === 'Enter' &&
+      !repeat &&
+      !ctrlKey &&
+      !metaKey &&
+      !altKey
+    ) {
       return candidateCount > 0 ? { type: 'accept' } : { type: 'none' };
     }
 
@@ -79,19 +96,18 @@ export function resolveScannerShortcut(params: {
         : { type: 'none' };
     }
 
-    if (isRetryModifierFree || isPlainAltTap) {
+    if (isRetryModifierFree) {
       return { type: 'retry' };
     }
 
     return { type: 'none' };
   }
 
-  // Only allow Space/Alt/Esc/R to retry when a recognition error ("kein Stein erkannt") is active
+  // Only allow Space/Esc/R to retry when a recognition error ("kein Stein erkannt") is active
   if (hasScanError) {
     if (
       (key === ' ' && !ctrlKey && !metaKey && !altKey) ||
-      isRetryModifierFree ||
-      isPlainAltTap
+      isRetryModifierFree
     ) {
       return { type: 'retry' };
     }

@@ -2,10 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   AUTO_SCAN_COOLDOWN_MS,
+  createActivePostAcceptGuard,
   createInitialAutoScanGuardState,
   createInitialDriftState,
   evaluateBackgroundDrift,
+  evaluatePostAcceptGuard,
   getAutoScanCooldownRemainingMs,
+  POST_ACCEPT_MIN_DELAY_MS,
   recordAutoScanOutcome,
 } from './backgroundDrift';
 
@@ -239,4 +242,48 @@ test('auto-scan rapid loop guard triggers recalibration + 5s cooldown after 3 ra
     assert.equal(s.shouldRecalibrateAndPause, false);
     guard = s.nextState;
   }
+});
+
+test('post-accept guard blocks re-scanning while the same brick remains in a similar spot, then unlocks once removed or swapped', () => {
+  const frame = new Uint8ClampedArray(64).fill(100);
+  let guard = createActivePostAcceptGuard(frame, 1000);
+
+  // Immediately after Enter while brick is still there -> blocked even after min delay
+  for (const nowMs of [1200, 1000 + POST_ACCEPT_MIN_DELAY_MS + 500, 10000]) {
+    const res = evaluatePostAcceptGuard(guard, {
+      motionDiff: 0.1,
+      objectDiff: 9.0, // brick still visible against empty table!
+      diffVsAccepted: 0.25, // tiny flicker, same brick in same spot
+      motionThreshold: 1.8,
+      objectThreshold: 4.5,
+      nowMs,
+    });
+    assert.equal(res.isBlocked, true);
+    guard = res.nextState;
+  }
+
+  // Once brick is removed (objectDiff drops below objectThreshold, calm) -> unlocks!
+  const cleared = evaluatePostAcceptGuard(guard, {
+    motionDiff: 0.15,
+    objectDiff: 0.3,
+    diffVsAccepted: 8.5,
+    motionThreshold: 1.8,
+    objectThreshold: 4.5,
+    nowMs: 10500,
+  });
+  assert.equal(cleared.isBlocked, false);
+  assert.equal(cleared.nextState.active, false);
+
+  // Also test direct brick swap: if brick is noticeably different after hand leaves, unlocks
+  let swapGuard = createActivePostAcceptGuard(frame, 20000);
+  const swapped = evaluatePostAcceptGuard(swapGuard, {
+    motionDiff: 0.2,
+    objectDiff: 8.0,
+    diffVsAccepted: 4.2,
+    motionThreshold: 1.8,
+    objectThreshold: 4.5,
+    nowMs: 20000 + POST_ACCEPT_MIN_DELAY_MS + 100,
+  });
+  assert.equal(swapped.isBlocked, false);
+  assert.equal(swapped.nextState.active, false);
 });

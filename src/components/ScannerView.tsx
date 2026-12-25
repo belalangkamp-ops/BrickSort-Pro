@@ -45,13 +45,17 @@ import {
 } from '../utils/scannerShortcuts';
 import {
   AUTO_SCAN_COOLDOWN_MS,
+  createActivePostAcceptGuard,
+  createInactivePostAcceptGuard,
   createInitialAutoScanGuardState,
   createInitialDriftState,
   evaluateBackgroundDrift,
+  evaluatePostAcceptGuard,
   getAutoScanCooldownRemainingMs,
   recordAutoScanOutcome,
   type AutoScanGuardState,
   type DriftTrackerState,
+  type PostAcceptGuardState,
 } from '../utils/backgroundDrift';
 import { recognizeBrickImage } from '../services/brickognizeApi';
 import { speakText } from '../utils/audioSpeech';
@@ -191,15 +195,21 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     'idle' | 'waiting_clear' | 'recalibrated' | 'slip_recalibrated'
   >('idle');
   const [autoScanCooldownSec, setAutoScanCooldownSec] = useState(0);
+  const [waitingForBrickRemoval, setWaitingForBrickRemoval] = useState(false);
 
   const isLockedRef = useRef(false);
   const isAnalyzingRef = useRef(false);
   const isCapturingRef = useRef(false);
   const hasScanBannerRef = useRef(false);
   const lastScanSourceRef = useRef<'auto' | 'manual'>('manual');
+  const lastScanDiffFrameRef = useRef<Uint8ClampedArray | null>(null);
+  const acceptedResultTsRef = useRef<number | null>(null);
   const driftStateRef = useRef<DriftTrackerState>(createInitialDriftState());
   const autoScanGuardRef = useRef<AutoScanGuardState>(
     createInitialAutoScanGuardState()
+  );
+  const postAcceptGuardRef = useRef<PostAcceptGuardState>(
+    createInactivePostAcceptGuard()
   );
   const driftNoticeTimerRef = useRef<number | null>(null);
 
@@ -265,6 +275,8 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     }
     setCameraActive(false);
     setAutoScanEnabled(false);
+    postAcceptGuardRef.current = createInactivePostAcceptGuard();
+    setWaitingForBrickRemoval(false);
     setScannerStatus(scanResult ? 'confirm' : 'idle');
   }, [scanResult]);
 
@@ -410,6 +422,8 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     setScanResult(null);
     setScanError(null);
     isLockedRef.current = false;
+    postAcceptGuardRef.current = createInactivePostAcceptGuard();
+    setWaitingForBrickRemoval(false);
     setAutoScanCooldownSec(Math.ceil(AUTO_SCAN_COOLDOWN_MS / 1000));
     setScannerStatus(cameraActive ? 'ready' : 'idle');
   }, [cameraActive, recalibrateFromCurrentVideo]);
@@ -526,6 +540,11 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       const video = videoRef.current;
       if (!video || video.readyState < 2) return;
 
+      if (source === 'manual') {
+        postAcceptGuardRef.current = createInactivePostAcceptGuard();
+        setWaitingForBrickRemoval(false);
+      }
+
       isCapturingRef.current = true;
       try {
         let canvas = captureCanvasRef.current;
@@ -558,6 +577,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         if (diffCtx) {
           diffCtx.drawImage(video, 0, 0, DIFF_W, DIFF_H);
           const frameBytes = diffCtx.getImageData(0, 0, DIFF_W, DIFF_H).data;
+          lastScanDiffFrameRef.current = new Uint8ClampedArray(frameBytes);
           detectedColor = extractDominantBrickColor({
             imageData: frameBytes,
             width: DIFF_W,
@@ -582,6 +602,8 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
   const handleCalibrateBackground = useCallback(() => {
     autoScanGuardRef.current = createInitialAutoScanGuardState();
+    postAcceptGuardRef.current = createInactivePostAcceptGuard();
+    setWaitingForBrickRemoval(false);
     setAutoScanCooldownSec(0);
     recalibrateFromCurrentVideo('manual');
   }, [recalibrateFromCurrentVideo]);
@@ -590,6 +612,8 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   useEffect(() => {
     if (!cameraActive) {
       autoScanGuardRef.current = createInitialAutoScanGuardState();
+      postAcceptGuardRef.current = createInactivePostAcceptGuard();
+      setWaitingForBrickRemoval(false);
       setAutoScanCooldownSec(0);
       return;
     }
@@ -641,11 +665,41 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         return;
       }
 
+      // Check post-accept guard so the just-accepted brick cannot be immediately re-scanned
+      // while it is still lying at a similar spot on the table
+      let isPostAcceptBlocked = false;
+      if (postAcceptGuardRef.current.active) {
+        const diffVsAccepted = postAcceptGuardRef.current.acceptedFrame
+          ? computeFrameDifference(
+              currentData,
+              postAcceptGuardRef.current.acceptedFrame
+            )
+          : 0;
+        const postEval = evaluatePostAcceptGuard(postAcceptGuardRef.current, {
+          motionDiff: mDiff,
+          objectDiff: oDiff,
+          diffVsAccepted,
+          motionThreshold: settings.motionThreshold,
+          objectThreshold: settings.objectThreshold,
+          nowMs,
+        });
+        postAcceptGuardRef.current = postEval.nextState;
+        isPostAcceptBlocked = postEval.isBlocked;
+        setWaitingForBrickRemoval((cur) =>
+          cur === postEval.isBlocked ? cur : postEval.isBlocked
+        );
+      } else {
+        setWaitingForBrickRemoval((cur) => (cur ? false : cur));
+      }
+
       // Slow ambient/camera drift tracking & clear-table auto-recalibration
       if (bgFrameRef.current) {
         const driftEval = evaluateBackgroundDrift(driftStateRef.current, {
           hasBackground: true,
-          isLocked: isLockedRef.current || hasScanBannerRef.current,
+          isLocked:
+            isLockedRef.current ||
+            hasScanBannerRef.current ||
+            isPostAcceptBlocked,
           motionDiff: mDiff,
           objectDiff: oDiff,
           motionThreshold: settings.motionThreshold,
@@ -676,6 +730,11 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
       if (isLockedRef.current) {
         setScannerStatus('confirm');
+        return;
+      }
+
+      if (isPostAcceptBlocked) {
+        setScannerStatus('ready');
         return;
       }
 
@@ -738,6 +797,9 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
   const handleAcceptCurrent = useCallback(() => {
     if (!scanResult || scanResult.candidates.length === 0) return;
+    if (acceptedResultTsRef.current === scanResult.timestamp) return;
+    acceptedResultTsRef.current = scanResult.timestamp;
+
     const candidate =
       scanResult.candidates[scanResult.selectedCandidateIndex] ||
       scanResult.candidates[0];
@@ -752,14 +814,46 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       outcome: 'accepted',
       nowMs: Date.now(),
     }).nextState;
+
+    if (cameraActive) {
+      postAcceptGuardRef.current = createActivePostAcceptGuard(
+        lastScanDiffFrameRef.current || prevFrameRef.current,
+        Date.now()
+      );
+      setWaitingForBrickRemoval(true);
+    }
+
     setScanResult(null);
     setScanError(null);
     isLockedRef.current = false;
     setScannerStatus(cameraActive ? 'ready' : 'idle');
   }, [cameraActive, onAcceptMatch, scanResult]);
 
-  // Keyboard shortcuts: Enter/Space = Accept, Space in standard ready mode = Manual Scan,
-  // Space on scan error = Retry, Arrow keys = cycle color candidates, Escape/R/Alt = Retry, Ctrl+Z = Undo
+  const handleDismissSurplus = useCallback(() => {
+    if (!scanResult || scanResult.candidates.length > 0) return;
+    autoScanGuardRef.current = recordAutoScanOutcome(autoScanGuardRef.current, {
+      source: lastScanSourceRef.current,
+      outcome: 'accepted',
+      nowMs: Date.now(),
+    }).nextState;
+
+    if (cameraActive) {
+      postAcceptGuardRef.current = createActivePostAcceptGuard(
+        lastScanDiffFrameRef.current || prevFrameRef.current,
+        Date.now()
+      );
+      setWaitingForBrickRemoval(true);
+    }
+
+    setScanResult(null);
+    setScanError(null);
+    isLockedRef.current = false;
+    setScannerStatus(cameraActive ? 'ready' : 'idle');
+  }, [cameraActive, scanResult]);
+
+  // Keyboard shortcuts: Enter/Space = Accept (Space also continues on surplus pile),
+  // Space in standard ready mode = Manual Scan, Space on scan error = Retry,
+  // Arrow keys = cycle color candidates, Escape/R = Retry, Ctrl+Z = Undo
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (document.querySelector('[role="dialog"]')) return;
@@ -783,9 +877,24 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         canManualScan:
           cameraActive &&
           scannerStatus !== 'analyzing' &&
-          !isAnalyzingRef.current,
+          !isAnalyzingRef.current &&
+          !waitingForBrickRemoval,
         isRerollOpen: Boolean(rerollState),
       });
+
+      if (
+        action.type === 'none' &&
+        waitingForBrickRemoval &&
+        e.key === ' ' &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !isFormInput &&
+        !rerollState
+      ) {
+        e.preventDefault();
+        return;
+      }
 
       if (action.type === 'none') return;
 
@@ -795,6 +904,8 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         onUndoLast();
       } else if (action.type === 'accept') {
         handleAcceptCurrent();
+      } else if (action.type === 'dismiss_surplus') {
+        handleDismissSurplus();
       } else if (action.type === 'retry') {
         handleRetryScan();
       } else if (action.type === 'scan') {
@@ -824,6 +935,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     cameraActive,
     captureFromVideoAndScan,
     handleAcceptCurrent,
+    handleDismissSurplus,
     handleRetryScan,
     onUndoLast,
     rerollState,
@@ -832,6 +944,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     scannerStatus,
     settings.speechEnabled,
     undoStack.length,
+    waitingForBrickRemoval,
   ]);
 
   const handleSwitchDesignId = (item: BrickognizeItem) => {
@@ -1061,11 +1174,13 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
   const statusBadgeText =
     scannerStatus === 'ready'
-      ? autoScanEnabled
-        ? autoScanCooldownSec > 0
-          ? `Kamera neu kalibriert · Pause (${autoScanCooldownSec}s)`
-          : 'Bereit · Auto-Scan aktiv'
-        : 'Kamera bereit'
+      ? waitingForBrickRemoval
+        ? 'Stein gebucht · Bitte Teil vom Tisch nehmen'
+        : autoScanEnabled
+          ? autoScanCooldownSec > 0
+            ? `Kamera neu kalibriert · Pause (${autoScanCooldownSec}s)`
+            : 'Bereit · Auto-Scan aktiv'
+          : 'Kamera bereit'
       : scannerStatus === 'motion'
         ? 'Bewegung erkannt — Hand wegziehen'
         : scannerStatus === 'analyzing'
@@ -1276,7 +1391,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                       wird in keinem aktiven Set mehr benötigt.
                     </p>
                     <p className="text-xs text-slate-400">
-                      Esc / R / Alt = Wiederholen
+                      Leertaste = Weiter · Esc / R = Wiederholen
                     </p>
                   </div>
                 )}
@@ -1307,15 +1422,17 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                   className="w-8 h-6 rounded object-cover border border-white/20"
                 />
                 <span>
-                  {autoScanCooldownSec > 0 || driftStatusHint === 'slip_recalibrated'
-                    ? autoScanCooldownSec > 0
-                      ? `Tisch neu kalibriert · Pause (${autoScanCooldownSec}s)`
-                      : 'Tisch nach Verrutschen neu kalibriert'
-                    : driftStatusHint === 'recalibrated'
-                      ? 'Tisch auto-nachkalibriert'
-                      : driftStatusHint === 'waiting_clear'
-                        ? 'Drift erkannt · Warte auf freien Tisch'
-                        : 'Tisch kalibriert'}
+                  {waitingForBrickRemoval
+                    ? 'Gebuchtes Teil entfernen'
+                    : autoScanCooldownSec > 0 || driftStatusHint === 'slip_recalibrated'
+                      ? autoScanCooldownSec > 0
+                        ? `Tisch neu kalibriert · Pause (${autoScanCooldownSec}s)`
+                        : 'Tisch nach Verrutschen neu kalibriert'
+                      : driftStatusHint === 'recalibrated'
+                        ? 'Tisch auto-nachkalibriert'
+                        : driftStatusHint === 'waiting_clear'
+                          ? 'Drift erkannt · Warte auf freien Tisch'
+                          : 'Tisch kalibriert'}
                 </span>
               </div>
             ) : null}
@@ -1342,7 +1459,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                 onClick={handleRetryScan}
                 className="px-3 py-1.5 rounded-md bg-rose-600 text-white text-xs font-medium shrink-0"
               >
-                Erneut versuchen (Leertaste / Esc / R / Alt)
+                Erneut versuchen (Leertaste / Esc / R)
               </button>
             </div>
           ) : null}
@@ -1538,7 +1655,17 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                       <Check className="w-5 h-5" />
                       <span>Annehmen (Enter / Leertaste)</span>
                     </button>
-                  ) : null}
+                  ) : (
+                    <button
+                      type="button"
+                      data-testid="dismiss-surplus-btn"
+                      onClick={handleDismissSurplus}
+                      className="flex-1 min-w-[200px] min-h-[46px] px-5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-display font-bold text-sm sm:text-base inline-flex items-center justify-center gap-2 transition-colors"
+                    >
+                      <Check className="w-5 h-5" />
+                      <span>Weiter · Überschuss (Leertaste)</span>
+                    </button>
+                  )}
 
                   <button
                     type="button"
@@ -1546,7 +1673,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                     className="min-h-[46px] px-5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 font-medium text-sm inline-flex items-center justify-center gap-2"
                   >
                     <RotateCcw className="w-4 h-4" />
-                    <span>Wiederholen (Esc / R / Alt)</span>
+                    <span>Wiederholen (Esc / R)</span>
                   </button>
                 </div>
               </div>
@@ -1751,15 +1878,17 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                 data-testid="auto-drift-hint"
                 className="text-[11px] text-slate-500 dark:text-slate-400"
               >
-                {autoScanCooldownSec > 0 || driftStatusHint === 'slip_recalibrated'
-                  ? autoScanCooldownSec > 0
-                    ? `Mehrfache schnelle Fehlscans erkannt (z. B. Kamera verrutscht) — Tisch neu kalibriert, ${autoScanCooldownSec}s Pause bis zum nächsten Auto-Scan.`
-                    : 'Kamera verrutscht erkannt — Tisch wurde automatisch neu kalibriert.'
-                  : driftStatusHint === 'recalibrated'
-                    ? 'Tisch wegen langsamer Bildveränderung automatisch neu kalibriert.'
-                    : driftStatusHint === 'waiting_clear'
-                      ? 'Langsame Bildveränderung erkannt — kalibriert automatisch neu, sobald der Tisch frei ist.'
-                      : 'Auto-Nachkalibrierung: Kalibriert den Tisch bei langsamem Licht-/Kamera-Drift sowie nach wiederholten Fehlscans automatisch neu.'}
+                {waitingForBrickRemoval
+                  ? 'Nächster Scan pausiert, bis das gerade angenommene Teil vom Tisch genommen wird.'
+                  : autoScanCooldownSec > 0 || driftStatusHint === 'slip_recalibrated'
+                    ? autoScanCooldownSec > 0
+                      ? `Mehrfache schnelle Fehlscans erkannt (z. B. Kamera verrutscht) — Tisch neu kalibriert, ${autoScanCooldownSec}s Pause bis zum nächsten Auto-Scan.`
+                      : 'Kamera verrutscht erkannt — Tisch wurde automatisch neu kalibriert.'
+                    : driftStatusHint === 'recalibrated'
+                      ? 'Tisch wegen langsamer Bildveränderung automatisch neu kalibriert.'
+                      : driftStatusHint === 'waiting_clear'
+                        ? 'Langsame Bildveränderung erkannt — kalibriert automatisch neu, sobald der Tisch frei ist.'
+                        : 'Auto-Nachkalibrierung: Kalibriert den Tisch bei langsamem Licht-/Kamera-Drift sowie nach wiederholten Fehlscans automatisch neu.'}
               </p>
             </div>
           </div>

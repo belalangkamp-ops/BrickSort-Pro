@@ -75,8 +75,8 @@ test('arrow keys cycle through likelihood-ordered color candidates when >1 candi
   );
 });
 
-test('Alt, Escape, and R trigger retry on scanResult or scanError', () => {
-  for (const key of ['Alt', 'Escape', 'r', 'R']) {
+test('Escape and R trigger retry on scanResult or scanError, while Alt is ignored', () => {
+  for (const key of ['Escape', 'r', 'R']) {
     assert.deepEqual(
       resolveScannerShortcut({
         ...BASE,
@@ -96,6 +96,34 @@ test('Alt, Escape, and R trigger retry on scanResult or scanError', () => {
       { type: 'retry' }
     );
   }
+
+  assert.deepEqual(
+    resolveScannerShortcut({
+      ...BASE,
+      key: 'Alt',
+      hasScanResult: true,
+      candidateCount: 2,
+    }),
+    { type: 'none' }
+  );
+  assert.deepEqual(
+    resolveScannerShortcut({
+      ...BASE,
+      key: 'Alt',
+      hasScanResult: true,
+      candidateCount: 0,
+    }),
+    { type: 'none' }
+  );
+  assert.deepEqual(
+    resolveScannerShortcut({
+      ...BASE,
+      key: 'Alt',
+      hasScanResult: false,
+      hasScanError: true,
+    }),
+    { type: 'none' }
+  );
 });
 
 test('Space retries on error, accepts on candidates, and triggers manual scan only in ready standard mode', () => {
@@ -149,7 +177,7 @@ test('Space retries on error, accepts on candidates, and triggers manual scan on
     { type: 'retry' }
   );
 
-  // Candidates present -> Space accepts!
+  // Candidates present -> Space accepts (unless repeat)!
   assert.deepEqual(
     resolveScannerShortcut({
       ...BASE,
@@ -160,12 +188,32 @@ test('Space retries on error, accepts on candidates, and triggers manual scan on
     }),
     { type: 'accept' }
   );
+  assert.deepEqual(
+    resolveScannerShortcut({
+      ...BASE,
+      key: 'Enter',
+      repeat: true,
+      hasScanResult: true,
+      candidateCount: 2,
+    }),
+    { type: 'none' }
+  );
 
-  // Surplus (0 candidates) -> Space does nothing, Esc/R/Alt retry
+  // Surplus (0 candidates) -> Space dismisses/continues (unless repeat), Esc/R retry
   assert.deepEqual(
     resolveScannerShortcut({
       ...BASE,
       key: ' ',
+      hasScanResult: true,
+      candidateCount: 0,
+    }),
+    { type: 'dismiss_surplus' }
+  );
+  assert.deepEqual(
+    resolveScannerShortcut({
+      ...BASE,
+      key: ' ',
+      repeat: true,
       hasScanResult: true,
       candidateCount: 0,
     }),

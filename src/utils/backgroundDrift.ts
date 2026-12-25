@@ -290,3 +290,90 @@ export function getAutoScanCooldownRemainingMs(
 ): number {
   return Math.max(0, state.cooldownUntilMs - nowMs);
 }
+
+export const POST_ACCEPT_MIN_DELAY_MS = 900;
+export const SAME_BRICK_CHANGE_MIN_DIFF = 1.6;
+
+export interface PostAcceptGuardState {
+  active: boolean;
+  acceptedAtMs: number;
+  acceptedFrame: Uint8ClampedArray | null;
+}
+
+export function createInactivePostAcceptGuard(): PostAcceptGuardState {
+  return {
+    active: false,
+    acceptedAtMs: 0,
+    acceptedFrame: null,
+  };
+}
+
+export function createActivePostAcceptGuard(
+  acceptedFrame: Uint8ClampedArray | null,
+  nowMs: number
+): PostAcceptGuardState {
+  return {
+    active: true,
+    acceptedAtMs: nowMs,
+    acceptedFrame: acceptedFrame ? new Uint8ClampedArray(acceptedFrame) : null,
+  };
+}
+
+/**
+ * Prevents Auto-Scan from immediately re-scanning the exact same brick that was just accepted
+ * while it is still lying at a similar position on the table.
+ * Unlocks once the minimum delay has passed AND either:
+ * - the table became empty (`objectDiff < objectThreshold` while calm), OR
+ * - a hand swap left a noticeably different frame (`diffVsAccepted >= changeThreshold` while still).
+ */
+export function evaluatePostAcceptGuard(
+  state: PostAcceptGuardState,
+  input: {
+    motionDiff: number;
+    objectDiff: number;
+    diffVsAccepted: number;
+    motionThreshold: number;
+    objectThreshold: number;
+    nowMs: number;
+  }
+): {
+  nextState: PostAcceptGuardState;
+  isBlocked: boolean;
+} {
+  if (!state.active) {
+    return { nextState: state, isBlocked: false };
+  }
+
+  if (input.nowMs - state.acceptedAtMs < POST_ACCEPT_MIN_DELAY_MS) {
+    return { nextState: state, isBlocked: true };
+  }
+
+  const calmLimit = Math.max(0.5, input.motionThreshold * 0.85);
+  const isMoving = input.motionDiff >= calmLimit;
+  if (isMoving) {
+    return { nextState: state, isBlocked: true };
+  }
+
+  const isTableEmpty = input.objectDiff < input.objectThreshold;
+  if (isTableEmpty) {
+    return {
+      nextState: createInactivePostAcceptGuard(),
+      isBlocked: false,
+    };
+  }
+
+  if (state.acceptedFrame) {
+    const changeThreshold = Math.max(
+      SAME_BRICK_CHANGE_MIN_DIFF,
+      input.objectThreshold * 0.35
+    );
+    if (input.diffVsAccepted >= changeThreshold) {
+      return {
+        nextState: createInactivePostAcceptGuard(),
+        isBlocked: false,
+      };
+    }
+  }
+
+  return { nextState: state, isBlocked: true };
+}

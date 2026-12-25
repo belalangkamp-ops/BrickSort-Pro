@@ -1,0 +1,79 @@
+name: Cleanup Old Workflow Runs
+
+on:
+  schedule:
+    # 1x pro Woche: jeden Sonntag um 02:00 UTC
+    - cron: "0 2 * * 0"
+  workflow_dispatch: {}
+
+permissions:
+  actions: write
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete old workflow runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        run: |
+          node -e '
+            const { execFileSync } = require("child_process");
+
+            const repo = process.env.REPO;
+            const currentRunId = Number(process.env.CURRENT_RUN_ID);
+
+            const raw = execFileSync(
+              "gh",
+              ["api", "--paginate", `repos/${repo}/actions/runs?per_page=100`],
+              { encoding: "utf8" }
+            );
+
+            const pages = raw
+              .trim()
+              .split(/\n(?=\{)/)
+              .filter(Boolean)
+              .map((chunk) => JSON.parse(chunk));
+
+            const allRuns = pages.flatMap((p) => p.workflow_runs || []);
+            allRuns.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+
+            const byWorkflow = new Map();
+            for (const run of allRuns) {
+              const key = run.workflow_id ?? "unknown";
+              if (!byWorkflow.has(key)) byWorkflow.set(key, []);
+              byWorkflow.get(key).push(run);
+            }
+
+            let deletedCount = 0;
+
+            for (const [workflowId, runs] of byWorkflow.entries()) {
+              const successes = runs.filter((r) => r.conclusion === "success");
+
+              if (successes.length < 3) {
+                console.log(`Workflow ${workflowId}: weniger als 3 erfolgreiche Läufe (${successes.length}) -> übersprungen.`);
+                continue;
+              }
+
+              const thirdSuccess = successes[2];
+              const cutoffTime = new Date(thirdSuccess.created_at).getTime();
+
+              for (const run of runs) {
+                if (run.id === currentRunId) continue;
+                if (run.status === "in_progress" || run.status === "queued" || run.status === "requested") {
+                  continue;
+                }
+
+                const runTime = new Date(run.created_at).getTime();
+                if (runTime < cutoffTime) {
+                  execFileSync("gh", ["api", "-X", "DELETE", `repos/${repo}/actions/runs/${run.id}`]);
+                  deletedCount++;
+                  console.log(`Gelöscht: Run #${run.run_number} (ID ${run.id}, ${run.conclusion}, ${run.created_at})`);
+                }
+              }
+            }
+
+            console.log(`Fertig. Insgesamt gelöschte Läufe: ${deletedCount}`);
+          '

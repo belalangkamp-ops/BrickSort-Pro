@@ -5,6 +5,8 @@ import {
   Check,
   Crosshair,
   ImagePlus,
+  Maximize2,
+  Minimize2,
   RefreshCw,
   RotateCcw,
   Scan,
@@ -48,15 +50,19 @@ import {
   createActivePostAcceptGuard,
   createInactivePostAcceptGuard,
   createInitialAutoScanGuardState,
-  createInitialDriftState,
-  evaluateBackgroundDrift,
   evaluatePostAcceptGuard,
   getAutoScanCooldownRemainingMs,
   recordAutoScanOutcome,
   type AutoScanGuardState,
-  type DriftTrackerState,
   type PostAcceptGuardState,
 } from '../utils/backgroundDrift';
+import {
+  loadCalibratedTableBackground,
+  loadCameraPreferences,
+  resolvePreferredCameraDeviceId,
+  saveCalibratedTableBackground,
+  saveCameraPreferences,
+} from '../utils/cameraStorage';
 import { recognizeBrickImage } from '../services/brickognizeApi';
 import { speakText } from '../utils/audioSpeech';
 import { PartImage } from './PartImage';
@@ -66,6 +72,8 @@ interface ScannerViewProps {
   settings: AppSettings;
   undoStack: UndoAction[];
   flashedSetId: string | null;
+  isFullscreen: boolean;
+  onToggleFullscreen: () => void;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
   onAcceptMatch: (candidate: MatchCandidate, scanContext?: BookingScanContext) => void;
   onUndoLast: () => void;
@@ -154,6 +162,8 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   settings,
   undoStack,
   flashedSetId,
+  isFullscreen,
+  onToggleFullscreen,
   onUpdateSettings,
   onAcceptMatch,
   onUndoLast,
@@ -171,8 +181,15 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
   const [cameraActive, setCameraActive] = useState(false);
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
-  const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
-  const [preferEnvironment, setPreferEnvironment] = useState(true);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>(
+    () => loadCameraPreferences().selectedDeviceId
+  );
+  const [selectedDeviceLabel, setSelectedDeviceLabel] = useState<string>(
+    () => loadCameraPreferences().selectedDeviceLabel
+  );
+  const [preferEnvironment, setPreferEnvironment] = useState<boolean>(
+    () => loadCameraPreferences().preferEnvironment
+  );
   const [cameraError, setCameraError] = useState<string | null>(null);
 
   const [hasBackground, setHasBackground] = useState(false);
@@ -192,7 +209,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   const [isRerollingAi, setIsRerollingAi] = useState(false);
   const [rerollError, setRerollError] = useState<string | null>(null);
   const [driftStatusHint, setDriftStatusHint] = useState<
-    'idle' | 'waiting_clear' | 'recalibrated' | 'slip_recalibrated'
+    'idle' | 'slip_recalibrated'
   >('idle');
   const [autoScanCooldownSec, setAutoScanCooldownSec] = useState(0);
   const [waitingForBrickRemoval, setWaitingForBrickRemoval] = useState(false);
@@ -200,11 +217,9 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   const isLockedRef = useRef(false);
   const isAnalyzingRef = useRef(false);
   const isCapturingRef = useRef(false);
-  const hasScanBannerRef = useRef(false);
   const lastScanSourceRef = useRef<'auto' | 'manual'>('manual');
   const lastScanDiffFrameRef = useRef<Uint8ClampedArray | null>(null);
   const acceptedResultTsRef = useRef<number | null>(null);
-  const driftStateRef = useRef<DriftTrackerState>(createInitialDriftState());
   const autoScanGuardRef = useRef<AutoScanGuardState>(
     createInitialAutoScanGuardState()
   );
@@ -212,10 +227,6 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     createInactivePostAcceptGuard()
   );
   const driftNoticeTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    hasScanBannerRef.current = Boolean(scanResult || scanError);
-  }, [scanError, scanResult]);
 
   useEffect(() => {
     return () => {
@@ -249,19 +260,74 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     .filter((s) => s.active)
     .sort((a, b) => a.priority - b.priority);
 
+  // Restore saved calibrated empty table background on mount (while keeping Auto-Scan OFF)
+  useEffect(() => {
+    const savedBg = loadCalibratedTableBackground();
+    if (!savedBg || bgFrameRef.current) return;
+
+    let cancelled = false;
+    const img = new Image();
+    img.onload = () => {
+      if (cancelled || bgFrameRef.current) return;
+      const canvas = document.createElement('canvas');
+      canvas.width = DIFF_W;
+      canvas.height = DIFF_H;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return;
+      ctx.drawImage(img, 0, 0, DIFF_W, DIFF_H);
+      const data = ctx.getImageData(0, 0, DIFF_W, DIFF_H).data;
+      bgFrameRef.current = new Uint8ClampedArray(data);
+      setHasBackground(true);
+      setBgPreviewUrl(savedBg);
+    };
+    img.src = savedBg;
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const refreshDevices = useCallback(async () => {
     if (!navigator.mediaDevices?.enumerateDevices) return;
     try {
       const list = await navigator.mediaDevices.enumerateDevices();
       const videoInputs = list.filter((d) => d.kind === 'videoinput');
       setDevices(videoInputs);
-      if (!selectedDeviceId && videoInputs.length > 0) {
-        setSelectedDeviceId(videoInputs[0].deviceId);
+
+      const resolved = resolvePreferredCameraDeviceId({
+        savedDeviceId: selectedDeviceId,
+        savedDeviceLabel: selectedDeviceLabel,
+        devices: videoInputs.map((d) => ({
+          deviceId: d.deviceId,
+          label: d.label,
+        })),
+      });
+
+      if (resolved.deviceId && resolved.deviceId !== selectedDeviceId) {
+        setSelectedDeviceId(resolved.deviceId);
+        const match = videoInputs.find((d) => d.deviceId === resolved.deviceId);
+        const nextLabel = match?.label || '';
+        if (nextLabel) setSelectedDeviceLabel(nextLabel);
+        saveCameraPreferences({
+          selectedDeviceId: resolved.deviceId,
+          selectedDeviceLabel: nextLabel || selectedDeviceLabel,
+          preferEnvironment,
+        });
+      } else if (resolved.matchedSaved && resolved.hasPermissions) {
+        const match = videoInputs.find((d) => d.deviceId === resolved.deviceId);
+        if (match?.label && match.label !== selectedDeviceLabel) {
+          setSelectedDeviceLabel(match.label);
+          saveCameraPreferences({
+            selectedDeviceId: resolved.deviceId,
+            selectedDeviceLabel: match.label,
+            preferEnvironment,
+          });
+        }
       }
     } catch {
       // Ignore enumerate failure before permission
     }
-  }, [selectedDeviceId]);
+  }, [preferEnvironment, selectedDeviceId, selectedDeviceLabel]);
 
   const stopCamera = useCallback(() => {
     if (streamRef.current) {
@@ -310,10 +376,43 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           };
 
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: videoConstraints,
-          audio: false,
-        });
+        let stream: MediaStream;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: videoConstraints,
+            audio: false,
+          });
+        } catch (primaryErr) {
+          // If a saved deviceId was unplugged/invalid, fall back cleanly to facingMode
+          const errName =
+            primaryErr instanceof DOMException
+              ? primaryErr.name
+              : primaryErr && typeof primaryErr === 'object' && 'name' in primaryErr
+                ? String((primaryErr as { name: unknown }).name)
+                : '';
+          if (
+            devId &&
+            (errName === 'OverconstrainedError' || errName === 'NotFoundError')
+          ) {
+            stream = await navigator.mediaDevices.getUserMedia({
+              video: {
+                facingMode: useEnv ? { ideal: 'environment' } : 'user',
+                width: { ideal: 1280 },
+                height: { ideal: 720 },
+              },
+              audio: false,
+            });
+            setSelectedDeviceId('');
+            setSelectedDeviceLabel('');
+            saveCameraPreferences({
+              selectedDeviceId: '',
+              selectedDeviceLabel: '',
+              preferEnvironment: useEnv,
+            });
+          } else {
+            throw primaryErr;
+          }
+        }
         streamRef.current = stream;
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
@@ -361,16 +460,15 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     (
       imgData: ImageData,
       canvas: HTMLCanvasElement,
-      reason: 'manual' | 'auto_drift' | 'auto_slip'
+      reason: 'manual' | 'auto_slip'
     ) => {
       bgFrameRef.current = new Uint8ClampedArray(imgData.data);
-      if (reason === 'manual' || reason === 'auto_slip') {
-        prevFrameRef.current = new Uint8ClampedArray(imgData.data);
-        setMotionDiff(0);
-      }
-      driftStateRef.current = createInitialDriftState();
+      prevFrameRef.current = new Uint8ClampedArray(imgData.data);
+      setMotionDiff(0);
       setHasBackground(true);
-      setBgPreviewUrl(canvas.toDataURL('image/jpeg', 0.7));
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+      setBgPreviewUrl(dataUrl);
+      saveCalibratedTableBackground(dataUrl);
       setObjectDiff(0);
 
       if (driftNoticeTimerRef.current !== null) {
@@ -378,16 +476,14 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         driftNoticeTimerRef.current = null;
       }
 
-      if (reason === 'auto_drift' || reason === 'auto_slip') {
-        const nextHint =
-          reason === 'auto_slip' ? 'slip_recalibrated' : 'recalibrated';
-        setDriftStatusHint(nextHint);
-        const holdMs =
-          reason === 'auto_slip' ? AUTO_SCAN_COOLDOWN_MS + 1500 : 3500;
+      if (reason === 'auto_slip') {
+        setDriftStatusHint('slip_recalibrated');
         driftNoticeTimerRef.current = window.setTimeout(() => {
-          setDriftStatusHint((cur) => (cur === nextHint ? 'idle' : cur));
+          setDriftStatusHint((cur) =>
+            cur === 'slip_recalibrated' ? 'idle' : cur
+          );
           driftNoticeTimerRef.current = null;
-        }, holdMs);
+        }, AUTO_SCAN_COOLDOWN_MS + 1500);
       } else {
         setDriftStatusHint('idle');
       }
@@ -396,7 +492,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   );
 
   const recalibrateFromCurrentVideo = useCallback(
-    (reason: 'manual' | 'auto_drift' | 'auto_slip') => {
+    (reason: 'manual' | 'auto_slip') => {
       const video = videoRef.current;
       if (!video || video.readyState < 2) return;
 
@@ -608,7 +704,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     recalibrateFromCurrentVideo('manual');
   }, [recalibrateFromCurrentVideo]);
 
-  // 300ms Two-Stage Motion, Drift Auto-Recalibration & Background Subtraction Loop
+  // 300ms Two-Stage Motion, Post-Accept Guard & Background Subtraction Loop
   useEffect(() => {
     if (!cameraActive) {
       autoScanGuardRef.current = createInitialAutoScanGuardState();
@@ -659,7 +755,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       setMotionDiff(mDiff);
       setObjectDiff(oDiff);
 
-      // Wait out any camera-slip recalibration cooldown before auto-triggering or drift tracking
+      // Wait out any camera-slip recalibration cooldown before auto-triggering
       if (cooldownMs > 0) {
         setScannerStatus(isLockedRef.current ? 'confirm' : 'ready');
         return;
@@ -690,42 +786,6 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         );
       } else {
         setWaitingForBrickRemoval((cur) => (cur ? false : cur));
-      }
-
-      // Slow ambient/camera drift tracking & clear-table auto-recalibration
-      if (bgFrameRef.current) {
-        const driftEval = evaluateBackgroundDrift(driftStateRef.current, {
-          hasBackground: true,
-          isLocked:
-            isLockedRef.current ||
-            hasScanBannerRef.current ||
-            isPostAcceptBlocked,
-          motionDiff: mDiff,
-          objectDiff: oDiff,
-          motionThreshold: settings.motionThreshold,
-          objectThreshold: settings.objectThreshold,
-          nowMs,
-        });
-
-        if (driftEval.shouldRecalibrate) {
-          applyCalibratedFrame(imgData, canvas, 'auto_drift');
-          if (isLockedRef.current) {
-            setScannerStatus('confirm');
-          } else {
-            setScannerStatus('ready');
-          }
-          return;
-        }
-
-        driftStateRef.current = driftEval.nextState;
-        const nextHint =
-          driftEval.status === 'waiting_clear' ? 'waiting_clear' : 'idle';
-        setDriftStatusHint((cur) => {
-          if (nextHint === 'waiting_clear') return 'waiting_clear';
-          return cur === 'recalibrated' || cur === 'slip_recalibrated'
-            ? cur
-            : 'idle';
-        });
       }
 
       if (isLockedRef.current) {
@@ -763,7 +823,6 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
     return () => window.clearInterval(timer);
   }, [
-    applyCalibratedFrame,
     autoScanEnabled,
     cameraActive,
     captureFromVideoAndScan,
@@ -1212,11 +1271,30 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       : null;
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+    <div
+      data-testid="scanner-root-grid"
+      className={`grid grid-cols-1 lg:grid-cols-12 ${
+        isFullscreen
+          ? 'gap-4 items-stretch flex-1 min-h-0 h-full'
+          : 'gap-6 items-start'
+      }`}
+    >
       {/* Left 8 columns: Camera Viewport + Controls + Match Result */}
-      <div className="lg:col-span-8 space-y-5">
+      <div
+        className={`lg:col-span-8 ${
+          isFullscreen
+            ? 'min-h-0 h-full flex flex-col gap-3'
+            : 'space-y-5'
+        }`}
+      >
         {/* Camera Viewport with Dynamic RGB Status Frame */}
-        <div className="rounded-2xl bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 p-4 space-y-4">
+        <div
+          className={`rounded-2xl bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 ${
+            isFullscreen
+              ? 'p-3.5 sm:p-4 flex-1 min-h-0 flex flex-col gap-3 overflow-y-auto'
+              : 'p-4 space-y-4'
+          }`}
+        >
           <div className="flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex items-center gap-2.5">
               <h1 className="font-display text-lg sm:text-xl font-bold text-slate-900 dark:text-white">
@@ -1230,7 +1308,31 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               </span>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="scanner-fullscreen-btn"
+                aria-pressed={isFullscreen}
+                onClick={onToggleFullscreen}
+                title={
+                  isFullscreen
+                    ? 'Vollbildmodus beenden'
+                    : 'Scanner im Vollbildmodus öffnen'
+                }
+                className={`min-h-[38px] px-3 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                  isFullscreen
+                    ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
+                    : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                {isFullscreen ? (
+                  <Minimize2 className="w-3.5 h-3.5" />
+                ) : (
+                  <Maximize2 className="w-3.5 h-3.5" />
+                )}
+                <span>{isFullscreen ? 'Vollbild beenden' : 'Vollbild'}</span>
+              </button>
+
               <button
                 type="button"
                 onClick={() =>
@@ -1266,12 +1368,19 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
           {/* Video / Image Frame */}
           <div
+            data-testid="scanner-video-frame"
             className={`relative w-full rounded-xl overflow-hidden bg-slate-950 transition-all duration-200 ${
-              scanResult && isHeroOverlayActive
-                ? 'min-h-[300px] sm:min-h-[360px]'
-                : scanResult
-                  ? 'h-56 sm:h-72'
-                  : 'min-h-[220px] sm:aspect-video max-h-[380px]'
+              isFullscreen
+                ? scanResult && isHeroOverlayActive
+                  ? 'flex-1 min-h-[340px]'
+                  : scanResult
+                    ? 'min-h-[220px] h-[34vh] shrink-0'
+                    : 'flex-1 min-h-[260px]'
+                : scanResult && isHeroOverlayActive
+                  ? 'min-h-[300px] sm:min-h-[360px]'
+                  : scanResult
+                    ? 'h-56 sm:h-72'
+                    : 'min-h-[220px] sm:aspect-video max-h-[380px]'
             } ${frameClass}`}
           >
             <video
@@ -1428,11 +1537,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                       ? autoScanCooldownSec > 0
                         ? `Tisch neu kalibriert · Pause (${autoScanCooldownSec}s)`
                         : 'Tisch nach Verrutschen neu kalibriert'
-                      : driftStatusHint === 'recalibrated'
-                        ? 'Tisch auto-nachkalibriert'
-                        : driftStatusHint === 'waiting_clear'
-                          ? 'Drift erkannt · Warte auf freien Tisch'
-                          : 'Tisch kalibriert'}
+                      : 'Tisch kalibriert'}
                 </span>
               </div>
             ) : null}
@@ -1776,13 +1881,23 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                   value={selectedDeviceId}
                   onChange={(e) => {
                     const id = e.target.value;
+                    const chosen = devices.find((d) => d.deviceId === id);
+                    const label = chosen?.label || '';
                     setSelectedDeviceId(id);
+                    setSelectedDeviceLabel(label);
+                    saveCameraPreferences({
+                      selectedDeviceId: id,
+                      selectedDeviceLabel: label,
+                      preferEnvironment,
+                    });
                     if (cameraActive) startCamera(id);
                   }}
                   className="flex-1 h-9 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-2.5 text-slate-800 dark:text-slate-100"
                 >
                   {devices.length === 0 ? (
-                    <option value="">Standard-Kamera</option>
+                    <option value={selectedDeviceId}>
+                      {selectedDeviceLabel || 'Standard-Kamera'}
+                    </option>
                   ) : (
                     devices.map((d, idx) => (
                       <option key={d.deviceId || idx} value={d.deviceId}>
@@ -1793,10 +1908,18 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                 </select>
                 <button
                   type="button"
+                  data-testid="prefer-environment-btn"
+                  aria-pressed={preferEnvironment}
                   onClick={() => {
                     const next = !preferEnvironment;
                     setPreferEnvironment(next);
                     setSelectedDeviceId('');
+                    setSelectedDeviceLabel('');
+                    saveCameraPreferences({
+                      selectedDeviceId: '',
+                      selectedDeviceLabel: '',
+                      preferEnvironment: next,
+                    });
                     if (cameraActive) startCamera('', next);
                   }}
                   className={`h-9 px-2.5 rounded-lg border whitespace-nowrap ${
@@ -1884,11 +2007,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                     ? autoScanCooldownSec > 0
                       ? `Mehrfache schnelle Fehlscans erkannt (z. B. Kamera verrutscht) — Tisch neu kalibriert, ${autoScanCooldownSec}s Pause bis zum nächsten Auto-Scan.`
                       : 'Kamera verrutscht erkannt — Tisch wurde automatisch neu kalibriert.'
-                    : driftStatusHint === 'recalibrated'
-                      ? 'Tisch wegen langsamer Bildveränderung automatisch neu kalibriert.'
-                      : driftStatusHint === 'waiting_clear'
-                        ? 'Langsame Bildveränderung erkannt — kalibriert automatisch neu, sobald der Tisch frei ist.'
-                        : 'Auto-Nachkalibrierung: Kalibriert den Tisch bei langsamem Licht-/Kamera-Drift sowie nach wiederholten Fehlscans automatisch neu.'}
+                    : 'Auto-Nachkalibrierung: Kalibriert den Tisch nur nach mehreren schnellen Fehlscans automatisch neu (5s Pause).'}
               </p>
             </div>
           </div>
@@ -1896,9 +2015,19 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       </div>
 
       {/* Right 4 columns: Live Mini Set Progress + Recent Bookings */}
-      <aside className="lg:col-span-4 space-y-5">
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111622] p-4 sm:p-5 space-y-3.5">
-          <div className="flex items-center justify-between">
+      <aside
+        className={`lg:col-span-4 ${
+          isFullscreen
+            ? 'min-h-0 h-full flex flex-col gap-4'
+            : 'space-y-5'
+        }`}
+      >
+        <div
+          className={`rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111622] p-4 sm:p-5 flex flex-col ${
+            isFullscreen ? 'gap-3 shrink-0 max-h-[45%] min-h-0' : 'space-y-3.5'
+          }`}
+        >
+          <div className="flex items-center justify-between shrink-0">
             <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
               Live-Fortschritt je Haufen
             </h2>
@@ -1912,7 +2041,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               Keine aktiven Sets vorhanden. Aktiviere oder lade ein Set im Tab „Sets“.
             </p>
           ) : (
-            <div className="space-y-3">
+            <div className={isFullscreen ? 'space-y-3 overflow-y-auto min-h-0 pr-0.5' : 'space-y-3'}>
               {activeSets.map((set) => {
                 const stats = calculateSetStats(set.parts, settings.includeSpares);
                 const isFlashed = flashedSetId === set.id;
@@ -1963,7 +2092,11 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         </div>
 
         {/* Recent Bookings + Clickable Booking Detail Info Panel Below */}
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111622] p-4 sm:p-5 space-y-3">
+        <div
+          className={`rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111622] p-4 sm:p-5 space-y-3 ${
+            isFullscreen ? 'flex-1 min-h-0 flex flex-col overflow-y-auto' : ''
+          }`}
+        >
           <div className="flex items-center justify-between">
             <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
               Letzte Buchungen

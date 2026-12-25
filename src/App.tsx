@@ -112,11 +112,77 @@ export default function App() {
   const [authModalTab, setAuthModalTab] = useState<AuthModalTab>('login');
   const [supabaseConfigEpoch, setSupabaseConfigEpoch] = useState(0);
   const [syncDirtyCounter, setSyncDirtyCounter] = useState(0);
+  const [isScannerFullscreen, setIsScannerFullscreen] = useState(false);
 
   const skipNextAutoSyncRef = useRef(false);
   const markSyncDirty = useCallback(() => {
     setSyncDirtyCounter((c) => c + 1);
   }, []);
+
+  // Sync app fullscreen state whenever the user exits browser fullscreen (e.g., via Esc or F11)
+  useEffect(() => {
+    const handleFullscreenChange = () => {
+      const hasNativeFs = Boolean(
+        document.fullscreenElement ||
+          (document as Document & { webkitFullscreenElement?: Element | null })
+            .webkitFullscreenElement
+      );
+      if (!hasNativeFs) {
+        setIsScannerFullscreen(false);
+      }
+    };
+    document.addEventListener('fullscreenchange', handleFullscreenChange);
+    document.addEventListener('webkitfullscreenchange', handleFullscreenChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', handleFullscreenChange);
+      document.removeEventListener(
+        'webkitfullscreenchange',
+        handleFullscreenChange
+      );
+    };
+  }, []);
+
+  const handleToggleScannerFullscreen = useCallback(async () => {
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    const root = document.documentElement as HTMLElement & {
+      webkitRequestFullscreen?: () => Promise<void> | void;
+    };
+    const hasNativeFs = Boolean(
+      doc.fullscreenElement || doc.webkitFullscreenElement
+    );
+
+    if (isScannerFullscreen) {
+      setIsScannerFullscreen(false);
+      try {
+        if (hasNativeFs) {
+          if (typeof doc.exitFullscreen === 'function') {
+            await doc.exitFullscreen();
+          } else if (typeof doc.webkitExitFullscreen === 'function') {
+            await doc.webkitExitFullscreen();
+          }
+        }
+      } catch {
+        // State already exited gracefully
+      }
+      return;
+    }
+
+    setIsScannerFullscreen(true);
+    try {
+      if (!hasNativeFs) {
+        if (typeof root.requestFullscreen === 'function') {
+          await root.requestFullscreen();
+        } else if (typeof root.webkitRequestFullscreen === 'function') {
+          await root.webkitRequestFullscreen();
+        }
+      }
+    } catch {
+      // Keep header-hidden fullscreen layout even if the browser/iframe blocks native Fullscreen API
+    }
+  }, [isScannerFullscreen]);
 
   // Sync theme class on <html>
   useEffect(() => {
@@ -874,7 +940,26 @@ export default function App() {
     if (tab !== 'sets') {
       setSelectedSetId(null);
     }
-  }, []);
+    if (tab !== 'scanner' && isScannerFullscreen) {
+      setIsScannerFullscreen(false);
+      const doc = document as Document & {
+        webkitFullscreenElement?: Element | null;
+        webkitExitFullscreen?: () => Promise<void> | void;
+      };
+      if (doc.fullscreenElement && typeof doc.exitFullscreen === 'function') {
+        doc.exitFullscreen().catch(() => {});
+      } else if (
+        doc.webkitFullscreenElement &&
+        typeof doc.webkitExitFullscreen === 'function'
+      ) {
+        try {
+          doc.webkitExitFullscreen();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }, [isScannerFullscreen]);
 
   if (!isReady) {
     return (
@@ -884,32 +969,51 @@ export default function App() {
     );
   }
 
+  const hideTopNav = isScannerFullscreen && activeTab === 'scanner';
+
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-[#090B10] text-slate-900 dark:text-slate-100 pb-16 md:pb-8">
-      <TopNav
-        activeTab={activeTab}
-        onSelectTab={handleSelectTab}
-        profiles={profiles}
-        activeProfileId={activeProfileId}
-        onSwitchProfile={handleSwitchProfile}
-        theme={settings.theme}
-        onToggleTheme={handleToggleTheme}
-        account={account}
-        onOpenAuthModal={handleOpenAuthModal}
-      />
+    <div
+      className={`flex flex-col bg-slate-50 dark:bg-[#090B10] text-slate-900 dark:text-slate-100 ${
+        hideTopNav
+          ? 'min-h-screen lg:h-dvh lg:overflow-hidden pb-3 lg:pb-0'
+          : 'min-h-screen pb-16 md:pb-8'
+      }`}
+    >
+      {!hideTopNav ? (
+        <TopNav
+          activeTab={activeTab}
+          onSelectTab={handleSelectTab}
+          profiles={profiles}
+          activeProfileId={activeProfileId}
+          onSwitchProfile={handleSwitchProfile}
+          theme={settings.theme}
+          onToggleTheme={handleToggleTheme}
+          account={account}
+          onOpenAuthModal={handleOpenAuthModal}
+        />
+      ) : null}
 
       <GlobalProgressHeader
         profileName={activeProfile?.name || 'Standard'}
         stats={globalStats}
+        isFullscreen={hideTopNav}
       />
 
-      <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 py-6">
+      <main
+        className={`flex-1 w-full mx-auto ${
+          hideTopNav
+            ? 'max-w-none min-h-0 flex flex-col px-3 sm:px-4 py-2.5 sm:py-3'
+            : 'max-w-7xl px-4 sm:px-6 py-6'
+        }`}
+      >
         {activeTab === 'scanner' ? (
           <ScannerView
             sets={sets}
             settings={settings}
             undoStack={undoStack}
             flashedSetId={flashedSetId}
+            isFullscreen={hideTopNav}
+            onToggleFullscreen={handleToggleScannerFullscreen}
             onUpdateSettings={handleUpdateSettings}
             onAcceptMatch={handleAcceptMatch}
             onUndoLast={handleUndoLast}

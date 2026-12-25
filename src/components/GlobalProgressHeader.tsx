@@ -5,18 +5,26 @@ import { formatGermanNumber, formatGermanPercent } from '../utils/sortingLogic';
 interface GlobalProgressHeaderProps {
   profileName: string;
   stats: GlobalStats;
+  isFullscreen?: boolean;
 }
 
 export const GlobalProgressHeader: React.FC<GlobalProgressHeaderProps> = ({
   profileName,
   stats,
+  isFullscreen = false,
 }) => {
   return (
     <section
       aria-label="Globaler Sortierfortschritt"
-      className="border-b border-slate-200/80 dark:border-slate-800/80 bg-white/70 dark:bg-[#0E121B]/80"
+      className="shrink-0 border-b border-slate-200/80 dark:border-slate-800/80 bg-white/70 dark:bg-[#0E121B]/80"
     >
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 py-3.5">
+      <div
+        className={`w-full mx-auto ${
+          isFullscreen
+            ? 'max-w-none px-3 sm:px-5 py-2.5'
+            : 'max-w-7xl px-4 sm:px-6 py-3.5'
+        }`}
+      >
         <div className="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-2 mb-2.5">
           <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
             <span className="text-xs font-medium text-slate-500 dark:text-slate-400">

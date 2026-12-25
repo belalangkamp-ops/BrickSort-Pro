@@ -1220,8 +1220,11 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     setRerollError(null);
   };
 
-  const frameClass =
-    scannerStatus === 'ready'
+  const isSurplusResult = Boolean(scanResult && scanResult.candidates.length === 0);
+
+  const frameClass = isSurplusResult
+    ? 'border-2 border-rose-500 shadow-[0_0_24px_rgba(244,63,94,0.45)]'
+    : scannerStatus === 'ready'
       ? 'scanner-frame-ready'
       : scannerStatus === 'motion'
         ? 'scanner-frame-motion'
@@ -1255,6 +1258,12 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       ? scanResult.candidates[scanResult.selectedCandidateIndex] ||
         scanResult.candidates[0]
       : null;
+
+  const activeRecognizedItem = scanResult
+    ? scanResult.topItems.find((item) => item.id === scanResult.activeDesignId) ||
+      scanResult.topItems[0] ||
+      null
+    : null;
 
   const selectedBooking =
     undoStack.find((u) => u.id === selectedBookingId) || null;
@@ -1428,7 +1437,13 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               <div
                 data-testid="scan-spotlight-overlay"
                 onClick={() => setIsHeroOverlayActive(false)}
-                className="relative w-full min-h-[300px] sm:min-h-[360px] bg-gradient-to-br from-slate-950 via-[#0E182B] to-slate-950 p-4 sm:p-7 flex flex-col justify-between gap-4 cursor-pointer select-none"
+                className={`relative w-full min-h-[300px] sm:min-h-[360px] p-4 sm:p-7 flex flex-col justify-between gap-4 cursor-pointer select-none ${
+                  isFullscreen ? 'h-full' : ''
+                } ${
+                  selectedCandidate
+                    ? 'bg-gradient-to-br from-slate-950 via-[#0E182B] to-slate-950'
+                    : 'bg-gradient-to-br from-rose-950 via-[#3b0a17] to-red-950 ring-2 ring-inset ring-rose-500/80'
+                }`}
               >
                 {selectedCandidate ? (
                   <>
@@ -1488,21 +1503,58 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                     </div>
                   </>
                 ) : (
-                  <div className="m-auto text-center space-y-3 max-w-lg py-6">
-                    <div className="font-display text-3xl sm:text-5xl font-extrabold text-amber-300">
-                      Überschuss-Haufen
+                  <>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-rose-200">
+                      <span>
+                        ÜBERSCHUSS · Design-ID {scanResult.activeDesignId}
+                      </span>
+                      {activeRecognizedItem ? (
+                        <span className="text-rose-200/90">
+                          {Math.round(activeRecognizedItem.score * 100)} % Erkennung
+                        </span>
+                      ) : null}
                     </div>
-                    <p className="text-base sm:text-xl text-amber-100">
-                      Design-ID{' '}
-                      <span className="font-mono font-bold">
-                        {scanResult.activeDesignId}
-                      </span>{' '}
-                      wird in keinem aktiven Set mehr benötigt.
-                    </p>
-                    <p className="text-xs text-slate-400">
-                      Leertaste = Weiter · Esc / R = Wiederholen
-                    </p>
-                  </div>
+
+                    <div className="my-auto py-1 flex flex-col sm:flex-row items-center gap-4 sm:gap-7">
+                      <div className="shrink-0 rounded-2xl p-1.5 bg-rose-950/70 ring-2 ring-rose-400/90 shadow-[0_0_20px_rgba(244,63,94,0.45)]">
+                        <PartImage
+                          key={`spotlight-surplus-${activeRecognizedItem?.img_url || scanResult.activeDesignId}`}
+                          src={activeRecognizedItem?.img_url}
+                          alt={
+                            activeRecognizedItem?.name ||
+                            `Teil ${scanResult.activeDesignId}`
+                          }
+                          colorRgb={scanResult.detectedColorHex || '94A3B8'}
+                          size="lg"
+                        />
+                      </div>
+
+                      <div className="flex-1 min-w-0 w-full text-center sm:text-left space-y-2">
+                        <div className="font-display text-3xl sm:text-5xl font-extrabold tracking-tight text-white leading-none">
+                          Überschuss-Haufen
+                        </div>
+                        {activeRecognizedItem?.name ? (
+                          <div className="font-display text-base sm:text-2xl font-bold text-rose-100 break-words leading-snug">
+                            {activeRecognizedItem.name}
+                          </div>
+                        ) : null}
+                        <p className="text-sm sm:text-lg text-rose-200">
+                          Design-ID{' '}
+                          <span className="font-mono font-bold text-white">
+                            {scanResult.activeDesignId}
+                          </span>{' '}
+                          wird in keinem aktiven Set mehr benötigt.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] sm:text-xs text-rose-200/80">
+                      <span>Erkanntes Teil zum Prüfen</span>
+                      <span>
+                        Leertaste = Weiter · Esc / R = Wiederholen
+                      </span>
+                    </div>
+                  </>
                 )}
               </div>
             ) : null}
@@ -1571,8 +1623,21 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
           {/* Scan Result & Target Pile Panel (Shown below viewport once 1.2s spotlight finishes) */}
           {scanResult && !isHeroOverlayActive ? (
-            <div className="rgb-border-shell" data-testid="scan-result-panel">
-              <div className="rounded-[14.5px] bg-slate-50 dark:bg-[#0D121D] p-4 sm:p-5 space-y-4">
+            <div
+              className={
+                selectedCandidate
+                  ? 'rgb-border-shell'
+                  : 'rounded-[16px] p-[2px] bg-gradient-to-br from-rose-500 via-red-600 to-rose-700 shadow-[0_0_24px_rgba(244,63,94,0.35)]'
+              }
+              data-testid="scan-result-panel"
+            >
+              <div
+                className={`rounded-[14.5px] p-4 sm:p-5 space-y-4 ${
+                  selectedCandidate
+                    ? 'bg-slate-50 dark:bg-[#0D121D]'
+                    : 'bg-rose-50 dark:bg-[#220a11]'
+                }`}
+              >
                 {/* Top-3 Brickognize Mold Selector */}
                 <div className="space-y-1.5">
                   <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
@@ -1658,14 +1723,38 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                 ) : (
                   <div
                     data-testid="surplus-pile-banner"
-                    className="rounded-xl border border-amber-300 dark:border-amber-700/70 bg-amber-50 dark:bg-amber-950/30 p-4 text-center space-y-1"
+                    className="rounded-xl border-2 border-rose-500/80 bg-rose-100/90 dark:bg-rose-950/60 p-4 flex flex-col sm:flex-row sm:items-center gap-4"
                   >
-                    <div className="font-display text-xl font-extrabold text-amber-800 dark:text-amber-200">
-                      Überschuss-Haufen
+                    <div className="shrink-0 mx-auto sm:mx-0 rounded-xl p-1 bg-rose-500/20 ring-2 ring-rose-500/75">
+                      <PartImage
+                        key={`panel-surplus-${activeRecognizedItem?.img_url || scanResult.activeDesignId}`}
+                        src={activeRecognizedItem?.img_url}
+                        alt={
+                          activeRecognizedItem?.name ||
+                          `Teil ${scanResult.activeDesignId}`
+                        }
+                        colorRgb={scanResult.detectedColorHex || '94A3B8'}
+                        size="lg"
+                      />
                     </div>
-                    <p className="text-sm text-amber-700 dark:text-amber-300">
-                      Design-ID <span className="font-mono font-semibold">{scanResult.activeDesignId}</span> wird in keinem aktiven Set mehr benötigt.
-                    </p>
+
+                    <div className="flex-1 min-w-0 text-center sm:text-left space-y-1.5">
+                      <div className="font-display text-xl sm:text-2xl font-extrabold tracking-tight text-rose-800 dark:text-rose-200">
+                        Überschuss-Haufen
+                      </div>
+                      {activeRecognizedItem?.name ? (
+                        <div className="text-sm font-semibold text-rose-900 dark:text-rose-100">
+                          {activeRecognizedItem.name}
+                        </div>
+                      ) : null}
+                      <p className="text-xs sm:text-sm text-rose-700 dark:text-rose-200/90">
+                        Design-ID{' '}
+                        <span className="font-mono font-bold">
+                          {scanResult.activeDesignId}
+                        </span>{' '}
+                        wird in keinem aktiven Set mehr benötigt.
+                      </p>
+                    </div>
                   </div>
                 )}
 
@@ -1765,7 +1854,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                       type="button"
                       data-testid="dismiss-surplus-btn"
                       onClick={handleDismissSurplus}
-                      className="flex-1 min-w-[200px] min-h-[46px] px-5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-display font-bold text-sm sm:text-base inline-flex items-center justify-center gap-2 transition-colors"
+                      className="flex-1 min-w-[200px] min-h-[46px] px-5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-display font-bold text-sm sm:text-base inline-flex items-center justify-center gap-2 transition-colors"
                     >
                       <Check className="w-5 h-5" />
                       <span>Weiter · Überschuss (Leertaste)</span>

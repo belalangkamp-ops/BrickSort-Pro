@@ -219,6 +219,39 @@ test('Space retries on error, accepts on candidates, and triggers manual scan on
     }),
     { type: 'none' }
   );
+
+  // Completed color manually selected among multiple candidates -> Space continues surplus,
+  // Enter does not book, ArrowRight still cycles back to open colors
+  assert.deepEqual(
+    resolveScannerShortcut({
+      ...BASE,
+      key: ' ',
+      hasScanResult: true,
+      candidateCount: 3,
+      isSelectedSurplus: true,
+    }),
+    { type: 'dismiss_surplus' }
+  );
+  assert.deepEqual(
+    resolveScannerShortcut({
+      ...BASE,
+      key: 'Enter',
+      hasScanResult: true,
+      candidateCount: 3,
+      isSelectedSurplus: true,
+    }),
+    { type: 'none' }
+  );
+  assert.deepEqual(
+    resolveScannerShortcut({
+      ...BASE,
+      key: 'ArrowRight',
+      hasScanResult: true,
+      candidateCount: 3,
+      isSelectedSurplus: true,
+    }),
+    { type: 'cycle_candidate', delta: 1 }
+  );
 });
 
 test('shortcuts are ignored inside form inputs', () => {

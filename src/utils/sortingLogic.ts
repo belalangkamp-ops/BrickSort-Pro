@@ -170,21 +170,26 @@ export function partitionAndSortParts(
 }
 
 /**
- * Matches Brickognize top-3 detected design IDs against all open parts across active sets.
+ * Matches Brickognize top-3 detected design IDs against parts across active sets.
  * When `detectedColor` is available and multiple color/set candidates exist, ranks closest color first
  * (breaking near-ties strictly by Set Priority).
+ * Completed parts (remaining_qty === 0) are ALWAYS excluded from guessing/auto-selection; when
+ * `options.includeCompleted` is true, they are appended after all open candidates so users can still
+ * manually switch to them (marked as surplus / complete).
  */
 export function matchBrickognizeItems(
   items: BrickognizeItem[],
   sets: UserSet[],
   includeSpares = false,
   preferredDesignId?: string,
-  detectedColor?: RgbColor | null
+  detectedColor?: RgbColor | null,
+  options?: { includeCompleted?: boolean }
 ): {
   topItems: BrickognizeItem[];
   activeDesignId: string;
   candidates: MatchCandidate[];
 } {
+  const includeCompleted = Boolean(options?.includeCompleted);
   const topItems = items.slice(0, 3);
   if (topItems.length === 0) {
     return { topItems: [], activeDesignId: '', candidates: [] };
@@ -194,32 +199,9 @@ export function matchBrickognizeItems(
     .filter((s) => s.active)
     .sort((a, b) => a.priority - b.priority);
 
-  const findCandidatesForDesignId = (item: BrickognizeItem): MatchCandidate[] => {
-    const matches: MatchCandidate[] = [];
-    const targetId = item.id.trim().toLowerCase();
-
-    for (const set of activeSets) {
-      for (const part of set.parts) {
-        if (!includeSpares && part.is_spare) continue;
-        if (part.found_qty >= part.needed_qty) continue;
-        if (part.part_num.trim().toLowerCase() === targetId) {
-          matches.push({
-            setId: set.id,
-            set_num: set.set_num,
-            set_name: set.name,
-            set_priority: set.priority,
-            part,
-            remaining_qty: part.needed_qty - part.found_qty,
-            brickognize_score: item.score,
-            brickognize_name: item.name,
-            brickognize_img_url: item.img_url,
-          });
-        }
-      }
-    }
-
-    if (detectedColor && matches.length > 1) {
-      const scored = matches.map((candidate) => {
+  const sortCandidateGroup = (group: MatchCandidate[]): MatchCandidate[] => {
+    if (detectedColor && group.length > 1) {
+      const scored = group.map((candidate) => {
         const parsed = parseHexRgb(candidate.part.color_rgb);
         const distance = parsed
           ? colorDistanceForBrickMatch(detectedColor, parsed)
@@ -237,7 +219,46 @@ export function matchBrickognizeItems(
       return scored.map((entry) => entry.candidate);
     }
 
-    return matches;
+    return group;
+  };
+
+  const findCandidatesForDesignId = (item: BrickognizeItem): MatchCandidate[] => {
+    const openMatches: MatchCandidate[] = [];
+    const completedMatches: MatchCandidate[] = [];
+    const targetId = item.id.trim().toLowerCase();
+
+    for (const set of activeSets) {
+      for (const part of set.parts) {
+        if (!includeSpares && part.is_spare) continue;
+        if (part.part_num.trim().toLowerCase() !== targetId) continue;
+
+        const remaining = Math.max(0, part.needed_qty - part.found_qty);
+        const candidate: MatchCandidate = {
+          setId: set.id,
+          set_num: set.set_num,
+          set_name: set.name,
+          set_priority: set.priority,
+          part,
+          remaining_qty: remaining,
+          brickognize_score: item.score,
+          brickognize_name: item.name,
+          brickognize_img_url: item.img_url,
+        };
+
+        if (remaining > 0) {
+          openMatches.push(candidate);
+        } else if (includeCompleted) {
+          completedMatches.push(candidate);
+        }
+      }
+    }
+
+    const sortedOpen = sortCandidateGroup(openMatches);
+    if (!includeCompleted) {
+      return sortedOpen;
+    }
+    const sortedCompleted = sortCandidateGroup(completedMatches);
+    return [...sortedOpen, ...sortedCompleted];
   };
 
   if (preferredDesignId) {
@@ -253,15 +274,31 @@ export function matchBrickognizeItems(
     }
   }
 
-  // Pick the highest-scoring Brickognize item that has open matches in active sets;
-  // if none have open matches, default to top item #1 (so user sees "Überschuss-Haufen").
-  for (const item of topItems) {
-    const candidates = findCandidatesForDesignId(item);
-    if (candidates.length > 0) {
+  // First pass: pick the highest-scoring Brickognize item that still has open matches in active sets.
+  const evaluated = topItems.map((item) => ({
+    item,
+    candidates: findCandidatesForDesignId(item),
+  }));
+
+  const firstWithOpen = evaluated.find((entry) =>
+    entry.candidates.some((c) => c.remaining_qty > 0)
+  );
+  if (firstWithOpen) {
+    return {
+      topItems,
+      activeDesignId: firstWithOpen.item.id,
+      candidates: firstWithOpen.candidates,
+    };
+  }
+
+  // Second pass (when includeCompleted): fall back to first item that exists in active sets (completed/surplus).
+  if (includeCompleted) {
+    const firstWithAny = evaluated.find((entry) => entry.candidates.length > 0);
+    if (firstWithAny) {
       return {
         topItems,
-        activeDesignId: item.id,
-        candidates,
+        activeDesignId: firstWithAny.item.id,
+        candidates: firstWithAny.candidates,
       };
     }
   }

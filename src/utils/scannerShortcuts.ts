@@ -21,6 +21,7 @@ export function resolveScannerShortcut(params: {
   hasUndoHistory: boolean;
   canManualScan?: boolean;
   isRerollOpen?: boolean;
+  isSelectedSurplus?: boolean;
 }): ScannerShortcutAction {
   const {
     key,
@@ -36,6 +37,7 @@ export function resolveScannerShortcut(params: {
     hasUndoHistory,
     canManualScan = false,
     isRerollOpen = false,
+    isSelectedSurplus = false,
   } = params;
 
   if (isFormInput) {
@@ -52,6 +54,8 @@ export function resolveScannerShortcut(params: {
     !ctrlKey && !metaKey && !altKey && (key === 'Escape' || lowerKey === 'r');
 
   if (hasScanResult) {
+    const treatsAsSurplus = candidateCount === 0 || isSelectedSurplus;
+
     if (
       key === ' ' &&
       !repeat &&
@@ -59,9 +63,9 @@ export function resolveScannerShortcut(params: {
       !metaKey &&
       !altKey
     ) {
-      return candidateCount > 0
-        ? { type: 'accept' }
-        : { type: 'dismiss_surplus' };
+      return treatsAsSurplus
+        ? { type: 'dismiss_surplus' }
+        : { type: 'accept' };
     }
 
     if (
@@ -71,7 +75,7 @@ export function resolveScannerShortcut(params: {
       !metaKey &&
       !altKey
     ) {
-      return candidateCount > 0 ? { type: 'accept' } : { type: 'none' };
+      return treatsAsSurplus ? { type: 'none' } : { type: 'accept' };
     }
 
     if (

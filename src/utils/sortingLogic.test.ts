@@ -252,6 +252,117 @@ test('matchBrickognizeItems guesses closest matching color first while preservin
   assert.equal(redGuess.candidates[0].part.color_name, 'Red');
 });
 
+test('matchBrickognizeItems with includeCompleted excludes completed colors from guessing but keeps them selectable at the end', () => {
+  const set = makeSet({
+    id: 's1',
+    set_num: '7744-1',
+    name: 'Police HQ',
+    priority: 1,
+    parts: [
+      makePart({
+        key: '3001__71__0',
+        part_num: '3001',
+        color_id: 71,
+        color_name: 'Light Bluish Gray',
+        color_rgb: 'A0A5A9',
+        needed_qty: 2,
+        found_qty: 2, // complete!
+      }),
+      makePart({
+        key: '3001__4__0',
+        part_num: '3001',
+        color_id: 4,
+        color_name: 'Red',
+        color_rgb: 'C91A09',
+        needed_qty: 2,
+        found_qty: 0,
+      }),
+      makePart({
+        key: '3001__2__0',
+        part_num: '3001',
+        color_id: 2,
+        color_name: 'Green',
+        color_rgb: '237841',
+        needed_qty: 2,
+        found_qty: 0,
+      }),
+    ],
+  });
+
+  // Camera mistakenly detects exact Gray — Gray must NOT be guessed at index 0,
+  // but must still remain selectable at the end with remaining_qty === 0.
+  const res = matchBrickognizeItems(
+    [{ id: '3001', name: 'Brick 2 x 4', img_url: null, score: 0.95 }],
+    [set],
+    false,
+    undefined,
+    { r: 160, g: 165, b: 169 },
+    { includeCompleted: true }
+  );
+
+  assert.equal(res.candidates.length, 3);
+  assert.notEqual(res.candidates[0].part.color_name, 'Light Bluish Gray');
+  assert.ok(res.candidates[0].remaining_qty > 0);
+  assert.ok(res.candidates[1].remaining_qty > 0);
+  assert.equal(res.candidates[2].part.color_name, 'Light Bluish Gray');
+  assert.equal(res.candidates[2].remaining_qty, 0);
+
+  // When top item #1 only has completed parts and top item #2 has open parts,
+  // prefer top item #2 automatically.
+  const set2 = makeSet({
+    id: 's2',
+    set_num: '31120-1',
+    priority: 2,
+    parts: [
+      makePart({
+        key: '3002__4__0',
+        part_num: '3002',
+        color_id: 4,
+        color_name: 'Red',
+        color_rgb: 'C91A09',
+        needed_qty: 1,
+        found_qty: 1, // complete
+      }),
+      makePart({
+        key: '3003__1__0',
+        part_num: '3003',
+        color_id: 1,
+        color_name: 'Blue',
+        color_rgb: '0055BF',
+        needed_qty: 2,
+        found_qty: 0, // open
+      }),
+    ],
+  });
+  const preferOpen = matchBrickognizeItems(
+    [
+      { id: '3002', name: 'Brick 2 x 3', img_url: null, score: 0.9 },
+      { id: '3003', name: 'Brick 2 x 2', img_url: null, score: 0.8 },
+    ],
+    [set2],
+    false,
+    undefined,
+    null,
+    { includeCompleted: true }
+  );
+  assert.equal(preferOpen.activeDesignId, '3003');
+  assert.equal(preferOpen.candidates[0].remaining_qty, 2);
+
+  // When ALL colors of the recognized part are complete, return them with remaining_qty === 0
+  // so surplus screen still shows every completed color marked red.
+  const allComplete = matchBrickognizeItems(
+    [{ id: '3002', name: 'Brick 2 x 3', img_url: null, score: 0.9 }],
+    [set2],
+    false,
+    undefined,
+    null,
+    { includeCompleted: true }
+  );
+  assert.equal(allComplete.activeDesignId, '3002');
+  assert.equal(allComplete.candidates.length, 1);
+  assert.equal(allComplete.candidates[0].remaining_qty, 0);
+});
+
 test('reorderSetPriorities updates priorities cleanly', () => {
   const sets = [
     makeSet({ id: 'a', priority: 1 }),

@@ -446,7 +446,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   const announceMatch = useCallback(
     (candidates: MatchCandidate[]) => {
       if (!settings.speechEnabled) return;
-      if (candidates.length === 0) {
+      if (candidates.length === 0 || candidates[0].remaining_qty <= 0) {
         speakText('Überschuss-Haufen');
         return;
       }
@@ -572,15 +572,17 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           sets,
           settings.includeSpares,
           undefined,
-          detectedColor
+          detectedColor,
+          { includeCompleted: true }
         );
 
+        const topCandidate = matched.candidates[0];
         const result: ScanMatchResult = {
           topItems: matched.topItems,
           activeDesignId: matched.activeDesignId,
           candidates: matched.candidates,
           selectedCandidateIndex: 0,
-          isSurplus: matched.candidates.length === 0,
+          isSurplus: !topCandidate || topCandidate.remaining_qty <= 0,
           capturedDataUrl: previewDataUrl,
           detectedColorHex: detectedColor ? rgbToHex(detectedColor) : null,
           timestamp: Date.now(),
@@ -857,11 +859,13 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   const handleAcceptCurrent = useCallback(() => {
     if (!scanResult || scanResult.candidates.length === 0) return;
     if (acceptedResultTsRef.current === scanResult.timestamp) return;
-    acceptedResultTsRef.current = scanResult.timestamp;
 
     const candidate =
       scanResult.candidates[scanResult.selectedCandidateIndex] ||
       scanResult.candidates[0];
+    if (!candidate || candidate.remaining_qty <= 0) return;
+    acceptedResultTsRef.current = scanResult.timestamp;
+
     onAcceptMatch(candidate, {
       topItems: scanResult.topItems,
       activeDesignId: scanResult.activeDesignId,
@@ -889,7 +893,14 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   }, [cameraActive, onAcceptMatch, scanResult]);
 
   const handleDismissSurplus = useCallback(() => {
-    if (!scanResult || scanResult.candidates.length > 0) return;
+    if (!scanResult) return;
+    const current =
+      scanResult.candidates.length > 0
+        ? scanResult.candidates[scanResult.selectedCandidateIndex] ||
+          scanResult.candidates[0]
+        : null;
+    if (current && current.remaining_qty > 0) return;
+
     autoScanGuardRef.current = recordAutoScanOutcome(autoScanGuardRef.current, {
       source: lastScanSourceRef.current,
       outcome: 'accepted',
@@ -921,6 +932,15 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       const isFormInput =
         tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 
+      const activeCandidate =
+        scanResult && scanResult.candidates.length > 0
+          ? scanResult.candidates[scanResult.selectedCandidateIndex] ||
+            scanResult.candidates[0]
+          : null;
+      const isSelectedSurplus = Boolean(
+        scanResult && (!activeCandidate || activeCandidate.remaining_qty <= 0)
+      );
+
       const action = resolveScannerShortcut({
         key: e.key,
         ctrlKey: e.ctrlKey,
@@ -939,6 +959,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           !isAnalyzingRef.current &&
           !waitingForBrickRemoval,
         isRerollOpen: Boolean(rerollState),
+        isSelectedSurplus,
       });
 
       if (
@@ -979,11 +1000,16 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         setScanResult({
           ...scanResult,
           selectedCandidateIndex: nextIndex,
+          isSurplus: !nextCandidate || nextCandidate.remaining_qty <= 0,
         });
         if (settings.speechEnabled && nextCandidate) {
-          speakText(
-            `Haufen ${nextCandidate.set_priority}, ${nextCandidate.part.color_name}`
-          );
+          if (nextCandidate.remaining_qty <= 0) {
+            speakText(`${nextCandidate.part.color_name}, Überschuss-Haufen`);
+          } else {
+            speakText(
+              `Haufen ${nextCandidate.set_priority}, ${nextCandidate.part.color_name}`
+            );
+          }
         }
       }
     };
@@ -1014,14 +1040,16 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       sets,
       settings.includeSpares,
       item.id,
-      detectedColor
+      detectedColor,
+      { includeCompleted: true }
     );
+    const topCandidate = rematched.candidates[0];
     setScanResult({
       ...scanResult,
       activeDesignId: rematched.activeDesignId,
       candidates: rematched.candidates,
       selectedCandidateIndex: 0,
-      isSurplus: rematched.candidates.length === 0,
+      isSurplus: !topCandidate || topCandidate.remaining_qty <= 0,
     });
     announceMatch(rematched.candidates);
   };
@@ -1220,7 +1248,22 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     setRerollError(null);
   };
 
-  const isSurplusResult = Boolean(scanResult && scanResult.candidates.length === 0);
+  const selectedCandidate =
+    scanResult && scanResult.candidates.length > 0
+      ? scanResult.candidates[scanResult.selectedCandidateIndex] ||
+        scanResult.candidates[0]
+      : null;
+
+  const isSelectedCandidateSurplus = Boolean(
+    selectedCandidate && selectedCandidate.remaining_qty <= 0
+  );
+  const isSurplusResult = Boolean(
+    scanResult &&
+      (scanResult.candidates.length === 0 || isSelectedCandidateSurplus)
+  );
+  const completedCandidateCount = scanResult
+    ? scanResult.candidates.filter((c) => c.remaining_qty <= 0).length
+    : 0;
 
   const frameClass = isSurplusResult
     ? 'border-2 border-rose-500 shadow-[0_0_24px_rgba(244,63,94,0.45)]'
@@ -1253,17 +1296,24 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               ? 'Scan-Fehler'
               : 'Kamera inaktiv — Test-Bild oder Webcam starten';
 
-  const selectedCandidate =
-    scanResult && scanResult.candidates.length > 0
-      ? scanResult.candidates[scanResult.selectedCandidateIndex] ||
-        scanResult.candidates[0]
-      : null;
-
   const activeRecognizedItem = scanResult
     ? scanResult.topItems.find((item) => item.id === scanResult.activeDesignId) ||
       scanResult.topItems[0] ||
       null
     : null;
+
+  const surplusPreviewImgSrc =
+    selectedCandidate?.part.part_img_url ||
+    selectedCandidate?.brickognize_img_url ||
+    activeRecognizedItem?.img_url;
+  const surplusPreviewAlt =
+    selectedCandidate?.part.name ||
+    activeRecognizedItem?.name ||
+    `Teil ${scanResult?.activeDesignId || ''}`;
+  const surplusPreviewColorRgb =
+    selectedCandidate?.part.color_rgb ||
+    scanResult?.detectedColorHex ||
+    '94A3B8';
 
   const selectedBooking =
     undoStack.find((u) => u.id === selectedBookingId) || null;
@@ -1440,12 +1490,12 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                 className={`relative w-full min-h-[300px] sm:min-h-[360px] p-4 sm:p-7 flex flex-col justify-between gap-4 cursor-pointer select-none ${
                   isFullscreen ? 'h-full' : ''
                 } ${
-                  selectedCandidate
+                  !isSurplusResult && selectedCandidate
                     ? 'bg-gradient-to-br from-slate-950 via-[#0E182B] to-slate-950'
                     : 'bg-gradient-to-br from-rose-950 via-[#3b0a17] to-red-950 ring-2 ring-inset ring-rose-500/80'
                 }`}
               >
-                {selectedCandidate ? (
+                {!isSurplusResult && selectedCandidate ? (
                   <>
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-cyan-300">
                       <span>
@@ -1518,13 +1568,10 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                     <div className="my-auto py-1 flex flex-col sm:flex-row items-center gap-4 sm:gap-7">
                       <div className="shrink-0 rounded-2xl p-1.5 bg-rose-950/70 ring-2 ring-rose-400/90 shadow-[0_0_20px_rgba(244,63,94,0.45)]">
                         <PartImage
-                          key={`spotlight-surplus-${activeRecognizedItem?.img_url || scanResult.activeDesignId}`}
-                          src={activeRecognizedItem?.img_url}
-                          alt={
-                            activeRecognizedItem?.name ||
-                            `Teil ${scanResult.activeDesignId}`
-                          }
-                          colorRgb={scanResult.detectedColorHex || '94A3B8'}
+                          key={`spotlight-surplus-${surplusPreviewImgSrc || scanResult.activeDesignId}`}
+                          src={surplusPreviewImgSrc}
+                          alt={surplusPreviewAlt}
+                          colorRgb={surplusPreviewColorRgb}
                           size="lg"
                         />
                       </div>
@@ -1533,17 +1580,42 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                         <div className="font-display text-3xl sm:text-5xl font-extrabold tracking-tight text-white leading-none">
                           Überschuss-Haufen
                         </div>
-                        {activeRecognizedItem?.name ? (
+                        {selectedCandidate ? (
+                          <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 pt-0.5">
+                            <span
+                              className="w-5 h-5 sm:w-6 sm:h-6 rounded-full border-2 border-rose-200/70 shrink-0"
+                              style={{
+                                backgroundColor: `#${selectedCandidate.part.color_rgb}`,
+                              }}
+                            />
+                            <span className="font-display text-base sm:text-2xl font-bold text-rose-100 break-words leading-snug">
+                              {selectedCandidate.part.color_name} · {selectedCandidate.part.name}
+                            </span>
+                          </div>
+                        ) : activeRecognizedItem?.name ? (
                           <div className="font-display text-base sm:text-2xl font-bold text-rose-100 break-words leading-snug">
                             {activeRecognizedItem.name}
                           </div>
                         ) : null}
                         <p className="text-sm sm:text-lg text-rose-200">
-                          Design-ID{' '}
-                          <span className="font-mono font-bold text-white">
-                            {scanResult.activeDesignId}
-                          </span>{' '}
-                          wird in keinem aktiven Set mehr benötigt.
+                          {selectedCandidate ? (
+                            <>
+                              Alle{' '}
+                              <span className="font-mono font-bold text-white">
+                                {selectedCandidate.part.needed_qty}
+                              </span>{' '}
+                              in {selectedCandidate.part.color_name} (Haufen #
+                              {selectedCandidate.set_priority}) wurden bereits gefunden.
+                            </>
+                          ) : (
+                            <>
+                              Design-ID{' '}
+                              <span className="font-mono font-bold text-white">
+                                {scanResult.activeDesignId}
+                              </span>{' '}
+                              wird in keinem aktiven Set mehr benötigt.
+                            </>
+                          )}
                         </p>
                       </div>
                     </div>
@@ -1551,7 +1623,9 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] sm:text-xs text-rose-200/80">
                       <span>Erkanntes Teil zum Prüfen</span>
                       <span>
-                        Leertaste = Weiter · Esc / R = Wiederholen
+                        {scanResult.candidates.length > 1
+                          ? 'Leertaste = Weiter · ←/→ = Farbe · Esc / R = Wiederholen'
+                          : 'Leertaste = Weiter · Esc / R = Wiederholen'}
                       </span>
                     </div>
                   </>
@@ -1625,7 +1699,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           {scanResult && !isHeroOverlayActive ? (
             <div
               className={
-                selectedCandidate
+                !isSurplusResult && selectedCandidate
                   ? 'rgb-border-shell'
                   : 'rounded-[16px] p-[2px] bg-gradient-to-br from-rose-500 via-red-600 to-rose-700 shadow-[0_0_24px_rgba(244,63,94,0.35)]'
               }
@@ -1633,7 +1707,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
             >
               <div
                 className={`rounded-[14.5px] p-4 sm:p-5 space-y-4 ${
-                  selectedCandidate
+                  !isSurplusResult && selectedCandidate
                     ? 'bg-slate-50 dark:bg-[#0D121D]'
                     : 'bg-rose-50 dark:bg-[#220a11]'
                 }`}
@@ -1670,7 +1744,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                 </div>
 
                 {/* Target Pile Giant Banner */}
-                {selectedCandidate ? (
+                {!isSurplusResult && selectedCandidate ? (
                   <div className="rounded-xl bg-gradient-to-r from-cyan-500/15 via-blue-500/15 to-violet-500/15 border border-cyan-500/40 p-4 flex flex-col sm:flex-row sm:items-center gap-4">
                     <PartImage
                       src={
@@ -1727,13 +1801,10 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                   >
                     <div className="shrink-0 mx-auto sm:mx-0 rounded-xl p-1 bg-rose-500/20 ring-2 ring-rose-500/75">
                       <PartImage
-                        key={`panel-surplus-${activeRecognizedItem?.img_url || scanResult.activeDesignId}`}
-                        src={activeRecognizedItem?.img_url}
-                        alt={
-                          activeRecognizedItem?.name ||
-                          `Teil ${scanResult.activeDesignId}`
-                        }
-                        colorRgb={scanResult.detectedColorHex || '94A3B8'}
+                        key={`panel-surplus-${surplusPreviewImgSrc || scanResult.activeDesignId}`}
+                        src={surplusPreviewImgSrc}
+                        alt={surplusPreviewAlt}
+                        colorRgb={surplusPreviewColorRgb}
                         size="lg"
                       />
                     </div>
@@ -1742,28 +1813,54 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                       <div className="font-display text-xl sm:text-2xl font-extrabold tracking-tight text-rose-800 dark:text-rose-200">
                         Überschuss-Haufen
                       </div>
-                      {activeRecognizedItem?.name ? (
+                      {selectedCandidate ? (
+                        <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 text-sm font-semibold text-rose-900 dark:text-rose-100">
+                          <span
+                            className="w-3.5 h-3.5 rounded-full border border-rose-700/40 dark:border-rose-300/40 shrink-0"
+                            style={{
+                              backgroundColor: `#${selectedCandidate.part.color_rgb}`,
+                            }}
+                          />
+                          <span>
+                            {selectedCandidate.part.color_name} · {selectedCandidate.part.name}
+                          </span>
+                        </div>
+                      ) : activeRecognizedItem?.name ? (
                         <div className="text-sm font-semibold text-rose-900 dark:text-rose-100">
                           {activeRecognizedItem.name}
                         </div>
                       ) : null}
                       <p className="text-xs sm:text-sm text-rose-700 dark:text-rose-200/90">
-                        Design-ID{' '}
-                        <span className="font-mono font-bold">
-                          {scanResult.activeDesignId}
-                        </span>{' '}
-                        wird in keinem aktiven Set mehr benötigt.
+                        {selectedCandidate ? (
+                          <>
+                            Haufen #{selectedCandidate.set_priority} [{selectedCandidate.set_num}] · Alle{' '}
+                            <span className="font-mono font-bold">
+                              {selectedCandidate.part.needed_qty}
+                            </span>{' '}
+                            gefunden (komplett) — nicht mehr benötigt.
+                          </>
+                        ) : (
+                          <>
+                            Design-ID{' '}
+                            <span className="font-mono font-bold">
+                              {scanResult.activeDesignId}
+                            </span>{' '}
+                            wird in keinem aktiven Set mehr benötigt.
+                          </>
+                        )}
                       </p>
                     </div>
                   </div>
                 )}
 
-                {/* Color / Set Candidates when > 1 open match exists */}
-                {scanResult.candidates.length > 1 ? (
+                {/* Color / Set Candidates (includes completed colors marked red so users can always switch) */}
+                {scanResult.candidates.length > 1 || isSelectedCandidateSurplus ? (
                   <div className="space-y-2">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
                       <span className="font-medium">
-                        Passende offene Farb- &amp; Set-Kandidaten ({scanResult.candidates.length})
+                        {completedCandidateCount > 0
+                          ? `Farb- & Set-Kandidaten (${scanResult.candidates.length} · ${completedCandidateCount} komplett)`
+                          : `Passende offene Farb- & Set-Kandidaten (${scanResult.candidates.length})`}
                       </span>
                       <span
                         data-testid="detected-color-hint"
@@ -1777,58 +1874,101 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                           />
                         ) : null}
                         <span>
-                          {scanResult.detectedColorHex
-                            ? 'Farbvorschlag vorausgewählt · Pfeiltasten (←/→) für nächste Farbe'
-                            : 'Pfeiltasten (←/→) zum Wechseln'}
+                          {completedCandidateCount > 0
+                            ? 'Komplette Farben beim Raten ausgeschlossen · ←/→ zum Wechseln'
+                            : scanResult.detectedColorHex
+                              ? 'Farbvorschlag vorausgewählt · Pfeiltasten (←/→) für nächste Farbe'
+                              : 'Pfeiltasten (←/→) zum Wechseln'}
                         </span>
                       </span>
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
                       {scanResult.candidates.map((cand, idx) => {
                         const isSel = idx === scanResult.selectedCandidateIndex;
-                        const isGuessedTop = idx === 0 && Boolean(scanResult.detectedColorHex);
+                        const isComplete = cand.remaining_qty <= 0;
+                        const isGuessedTop =
+                          idx === 0 &&
+                          Boolean(scanResult.detectedColorHex) &&
+                          !isComplete;
                         return (
                           <button
                             key={`${cand.setId}__${cand.part.key}`}
                             type="button"
+                            data-testid={`candidate-card-${cand.set_num}-${cand.part.color_name}`}
+                            data-complete={isComplete ? 'true' : 'false'}
                             onClick={() => {
                               setScanResult({
                                 ...scanResult,
                                 selectedCandidateIndex: idx,
+                                isSurplus: isComplete,
                               });
                               if (settings.speechEnabled) {
-                                speakText(
-                                  `Haufen ${cand.set_priority}, ${cand.part.color_name}`
-                                );
+                                if (isComplete) {
+                                  speakText(
+                                    `${cand.part.color_name}, Überschuss-Haufen`
+                                  );
+                                } else {
+                                  speakText(
+                                    `Haufen ${cand.set_priority}, ${cand.part.color_name}`
+                                  );
+                                }
                               }
                             }}
                             className={`text-left rounded-xl border p-2.5 transition-all flex items-center gap-2.5 ${
-                              isSel
-                                ? 'border-cyan-500 bg-cyan-500/10 ring-1 ring-cyan-500/40'
-                                : 'border-slate-200 dark:border-slate-700 hover:border-slate-400'
+                              isComplete
+                                ? isSel
+                                  ? 'border-rose-500 bg-rose-500/20 dark:bg-rose-950/75 ring-2 ring-rose-500/75'
+                                  : 'border-rose-400/80 dark:border-rose-700/80 bg-rose-50/85 dark:bg-rose-950/40 hover:border-rose-500'
+                                : isSel
+                                  ? 'border-cyan-500 bg-cyan-500/10 ring-1 ring-cyan-500/40'
+                                  : 'border-slate-200 dark:border-slate-700 bg-white/70 dark:bg-slate-900/40 hover:border-slate-400'
                             }`}
                           >
                             <span
-                              className="w-5 h-5 rounded-full border border-black/20 dark:border-white/25 shrink-0"
+                              className={`w-5 h-5 rounded-full shrink-0 ${
+                                isComplete
+                                  ? 'ring-2 ring-rose-500/80 border border-rose-200 dark:border-rose-900'
+                                  : 'border border-black/20 dark:border-white/25'
+                              }`}
                               style={{ backgroundColor: `#${cand.part.color_rgb}` }}
                             />
                             <div className="min-w-0 flex-1">
                               <div className="flex items-center justify-between gap-1.5">
-                                <span className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                                <span
+                                  className={`text-xs font-semibold truncate ${
+                                    isComplete
+                                      ? 'text-rose-800 dark:text-rose-200'
+                                      : 'text-slate-900 dark:text-white'
+                                  }`}
+                                >
                                   {cand.part.color_name}
                                 </span>
                                 <span
                                   className={`text-[10px] font-semibold shrink-0 ${
-                                    isGuessedTop
-                                      ? 'text-cyan-600 dark:text-cyan-400'
-                                      : 'text-slate-400 dark:text-slate-500 font-mono'
+                                    isComplete
+                                      ? 'text-rose-600 dark:text-rose-400 font-bold'
+                                      : isGuessedTop
+                                        ? 'text-cyan-600 dark:text-cyan-400'
+                                        : 'text-slate-400 dark:text-slate-500 font-mono'
                                   }`}
                                 >
-                                  {isGuessedTop ? '#1 · Vorschlag' : `#${idx + 1}`}
+                                  {isComplete
+                                    ? 'Überschuss'
+                                    : isGuessedTop
+                                      ? '#1 · Vorschlag'
+                                      : `#${idx + 1}`}
                                 </span>
                               </div>
-                              <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
-                                Haufen #{cand.set_priority} · {cand.remaining_qty} offen
+                              <div
+                                className={`text-[11px] font-mono truncate ${
+                                  isComplete
+                                    ? 'text-rose-700/90 dark:text-rose-300/90'
+                                    : 'text-slate-500 dark:text-slate-400'
+                                }`}
+                              >
+                                {isComplete
+                                  ? `Haufen #${cand.set_priority} · 0 offen`
+                                  : `Haufen #${cand.set_priority} · ${cand.remaining_qty} offen`}
                               </div>
                             </div>
                           </button>
@@ -1840,7 +1980,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
                 {/* Action Buttons */}
                 <div className="flex flex-wrap items-center gap-3">
-                  {selectedCandidate ? (
+                  {!isSurplusResult && selectedCandidate ? (
                     <button
                       type="button"
                       onClick={handleAcceptCurrent}

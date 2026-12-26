@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="rgbBorder" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f43f5e" />
+      <stop offset="28%" stop-color="#8b5cf6" />
+      <stop offset="52%" stop-color="#3b82f6" />
+      <stop offset="76%" stop-color="#06b6d4" />
+      <stop offset="100%" stop-color="#eab308" />
+    </linearGradient>
+    <style>
+      @media (prefers-reduced-motion: no-preference) {
+        .brick-body {
+          animation: brickGlow 3.6s ease-in-out infinite;
+        }
+      }
+      @keyframes brickGlow {
+        0%, 100% { fill-opacity: 0.28; }
+        50% { fill-opacity: 0.5; }
+      }
+    </style>
+  </defs>
+
+  <!-- Outer RGB Cockpit Gradient Frame -->
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#rgbBorder)" />
+  <!-- Inner Dark Tile -->
+  <rect x="6.5" y="6.5" width="51" height="51" rx="11.5" fill="#0D111A" />
+
+  <!-- BrickSort Pro Brick Icon (scaled for crisp 16x16–32x32 legibility) -->
+  <g transform="translate(11, 14)">
+    <!-- Left & Right Studs -->
+    <rect x="7" y="4" width="10" height="7" rx="2" fill="#22d3ee" />
+    <rect x="25" y="4" width="10" height="7" rx="2" fill="#22d3ee" />
+    <!-- Main Brick Body -->
+    <rect
+      class="brick-body"
+      x="3"
+      y="10"
+      width="36"
+      height="22"
+      rx="4.2"
+      fill="#06b6d4"
+      fill-opacity="0.28"
+      stroke="#22d3ee"
+      stroke-width="3.6"
+    />
+  </g>
+</svg>

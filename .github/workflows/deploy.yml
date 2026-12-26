@@ -23,6 +23,8 @@ jobs:
         env:
           VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
           VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+          VITE_APP_VERSION: ${{ github.run_number }}
+          VITE_GITHUB_REPOSITORY: ${{ github.repository }}
         run: npm run build
 
       - uses: actions/upload-pages-artifact@v3
